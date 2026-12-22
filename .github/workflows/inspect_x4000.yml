@@ -9,23 +9,23 @@ jobs:
   inspect:
     runs-on: macos-15-intel
     steps:
-      - name: Disassemble exact AMDRadeonX4000 memory and resource functions
+      - name: Verify bit 21, fallback, and DisplayPipe memory assumptions
         run: |
           set -e
           python3 - << 'PYEOF'
-          import os, re, struct, subprocess
+          import re, struct, subprocess
 
           kc_path = "/System/Library/KernelCollections/SystemKernelExtensions.kc"
 
           def parse_fileset(path):
               with open(path, "rb") as f:
-                  magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack("<IIIIIIII", f.read(32))
+                  _, _, _, _, ncmds, _, _, _ = struct.unpack("<IIIIIIII", f.read(32))
                   entries = {}
                   for _ in range(ncmds):
                       pos = f.tell()
                       cmd, cmdsize = struct.unpack("<II", f.read(8))
                       if cmd == 0x80000035:
-                          vmaddr, fileoff, str_off, _res = struct.unpack("<QQII", f.read(24))
+                          vmaddr, fileoff, str_off, _ = struct.unpack("<QQII", f.read(24))
                           f.seek(pos + str_off)
                           name = f.read(cmdsize - str_off).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
                           entries[name] = (vmaddr, fileoff)
@@ -35,7 +35,7 @@ jobs:
           def parse_macho(path, base_off):
               with open(path, "rb") as f:
                   f.seek(base_off)
-                  magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack("<IIIIIIII", f.read(32))
+                  _, _, _, _, ncmds, _, _, _ = struct.unpack("<IIIIIIII", f.read(32))
                   symoff = nsyms = stroff = strsize = 0
                   segments = []
                   for _ in range(ncmds):
@@ -43,7 +43,7 @@ jobs:
                       cmd, cmdsize = struct.unpack("<II", f.read(8))
                       if cmd == 0x19:
                           segname = f.read(16).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-                          vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, segflags = struct.unpack("<QQQQIIII", f.read(48))
+                          vmaddr, vmsize, fileoff, filesize, _, _, _, _ = struct.unpack("<QQQQIIII", f.read(48))
                           segments.append((segname, vmaddr, vmsize, fileoff, filesize))
                       elif cmd == 0x2:
                           symoff, nsyms, stroff, strsize = struct.unpack("<IIII", f.read(16))
@@ -54,30 +54,21 @@ jobs:
                   symdata = f.read(nsyms * 16)
                   syms = []
                   for i in range(nsyms):
-                      n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", symdata, i * 16)
+                      n_strx, n_type, _, _, n_value = struct.unpack_from("<IBBHQ", symdata, i * 16)
                       if n_value == 0:
                           continue
                       if n_strx < len(strtab):
                           end = strtab.find(b"\x00", n_strx)
                           if end == -1:
                               end = len(strtab)
-                          name = strtab[n_strx:end].decode("utf-8", errors="replace")
-                          syms.append((n_value, n_type, name))
+                          syms.append((n_value, n_type, strtab[n_strx:end].decode("utf-8", errors="replace")))
                   syms.sort(key=lambda x: x[0])
                   return syms, segments
 
           def write_mini_macho(out_path, vmaddr, code):
               hdr = struct.pack("<IIIIIIII", 0xfeedfacf, 0x01000007, 3, 1, 1, 152, 0, 0)
-              seg = struct.pack(
-                  "<II16sQQQQIIII",
-                  0x19, 152, b"__TEXT".ljust(16, b"\x00"),
-                  vmaddr, len(code), 184, len(code), 7, 5, 1, 0
-              )
-              sect = struct.pack(
-                  "<16s16sQQIIIIIIII",
-                  b"__text".ljust(16, b"\x00"), b"__TEXT".ljust(16, b"\x00"),
-                  vmaddr, len(code), 184, 0, 0, 0, 0x80000400, 0, 0, 0
-              )
+              seg = struct.pack("<II16sQQQQIIII", 0x19, 152, b"__TEXT".ljust(16, b"\x00"), vmaddr, len(code), 184, len(code), 7, 5, 1, 0)
+              sect = struct.pack("<16s16sQQIIIIIIII", b"__text".ljust(16, b"\x00"), b"__TEXT".ljust(16, b"\x00"), vmaddr, len(code), 184, 0, 0, 0, 0x80000400, 0, 0, 0)
               with open(out_path, "wb") as f:
                   f.write(hdr + seg + sect + code)
 
@@ -92,81 +83,65 @@ jobs:
                   sym_map[val] = name
 
           def vm_to_off(segs, addr):
-              for segname, vmaddr, vmsize, fileoff, filesize in segs:
+              for _, vmaddr, _, fileoff, filesize in segs:
                   if vmaddr <= addr < vmaddr + filesize:
                       return fileoff + (addr - vmaddr)
               return None
 
-          def read_cstr(segs, addr):
-              off = vm_to_off(segs, addr)
-              if off is None:
-                  return None
-              with open(kc_path, "rb") as f:
-                  f.seek(off)
-                  raw = f.read(110)
-              s = raw.split(b"\x00", 1)[0]
-              if len(s) >= 3 and all(32 <= b < 127 or b in (9, 10) for b in s):
-                  return repr(s.decode("ascii", errors="ignore"))
-              return None
-
-          def disasm_func(bid, target_name):
+          def disasm_func(bid, target_name, max_sz=0x900):
               syms, segs = parsed[bid]
-              for idx, (val, ntype, name) in enumerate(syms):
+              for idx, (val, _, name) in enumerate(syms):
                   if name == target_name:
                       end_vm = syms[idx + 1][0] if idx + 1 < len(syms) else val + 0x400
                       if end_vm <= val:
                           end_vm = val + 0x400
-                      size = min(end_vm - val, 0xe00)
+                      size = min(end_vm - val, max_sz)
                       off = vm_to_off(segs, val)
                       with open(kc_path, "rb") as f:
                           f.seek(off)
                           code = f.read(size)
                       write_mini_macho("/tmp/fn.o", val, code)
-                      p = subprocess.run(
-                          ["objdump", "--macho", "-d", "--no-show-raw-insn", "/tmp/fn.o"],
-                          capture_output=True, text=True
-                      )
-                      dem = subprocess.run(["c++filt", name], capture_output=True, text=True).stdout.strip()
-                      print(f"\n==================== {name} ====================")
-                      print(f"// {dem} [0x{val:x}..0x{val+size:x}]")
-                      lines = [l for l in p.stdout.splitlines() if re.match(r"^\s*[0-9a-fA-F]+:\s", l)]
-                      for i, line in enumerate(lines):
+                      p = subprocess.run(["objdump", "--macho", "-d", "--no-show-raw-insn", "/tmp/fn.o"], capture_output=True, text=True)
+                      print(f"\n==================== {name} [0x{val:x}..0x{val+size:x}] ====================")
+                      for line in p.stdout.splitlines():
+                          if not re.match(r"^\s*[0-9a-fA-F]+:\s", line):
+                              continue
                           note = ""
                           m = re.search(r"\b(?:callq?|jmpq?)\s+0x([0-9a-fA-F]+)", line)
-                          if m:
-                              tgt = int(m.group(1), 16)
-                              if tgt in sym_map:
-                                  note = f"  ; {sym_map[tgt]}"
-                          else:
-                              m_rip = re.search(r"(-?0x[0-9a-fA-F]+|\-?\d+)\(%rip\)", line)
-                              if m_rip and i + 1 < len(lines):
-                                  next_addr = int(lines[i + 1].strip().split(":")[0], 16)
-                                  disp = int(m_rip.group(1), 0)
-                                  tgt = next_addr + disp
-                                  if tgt in sym_map:
-                                      note = f"  ; {sym_map[tgt]}"
-                                  else:
-                                      cs = read_cstr(segs, tgt)
-                                      if cs:
-                                          note = f"  ; str={cs}"
+                          if m and int(m.group(1), 16) in sym_map:
+                              note = f"  ; {sym_map[int(m.group(1), 16)]}"
                           print(line + note)
                       return
               print(f"NOT FOUND: {target_name}")
 
-          x4k_funcs = [
-              "__ZN37AMDRadeonX4000_AMDGraphicsAccelerator19populateAccelConfigEP13IOAccelConfig",
-              "__ZN31AMDRadeonX4000_AMDAccelResource26configureAllocationOptionsEv",
-              "__ZN31AMDRadeonX4000_AMDAccelResource23getMemoryAllocParameterEv",
-              "__ZN31AMDRadeonX4000_AMDAccelResource11allocMemoryEP14IOAccelShared2",
-              "__ZN31AMDRadeonX4000_AMDAccelResource8fallbackEv",
-              "__ZN31AMDRadeonX4000_AMDAccelResource7prepareEv",
-              "__ZN31AMDRadeonX4000_AMDAccelResource10initializeEP22IOAccelNewResourceArgsy",
-              "__ZN32AMDRadeonX4000_AMDAccelVidMemory13allocPhysicalEv",
-              "__ZN32AMDRadeonX4000_AMDAccelMemoryMap7prepareEv",
-              "__ZN26AMDRadeonX4000_AMDHWMemory19allocateLargeBlocksEP16AMDMemoryElementyyy15_eOP_ORIGINATOR9_eOP_TYPEb",
-              "__ZN26AMDRadeonX4000_AMDHWMemory21allocateNonContiguousEP16AMDMemoryElementyy28_eAMD_MEMORY_ALLOCATION_TYPEbby15_eOP_ORIGINATOR9_eOP_TYPE",
-              "__ZN26AMDRadeonX4000_AMDHWMemory12initVRAMInfoEv",
-          ]
-          for fn in x4k_funcs:
-              disasm_func("com.apple.kext.AMDRadeonX4000", fn)
+          # Also check ALL AppleIntel* populateAccelConfig flags to see exact Intel unified-memory flags!
+          for bid in sorted(entries):
+              if "Intel" in bid and "Graphics" in bid and "Framebuffer" not in bid:
+                  vm, off = entries[bid]
+                  syms, segs = parse_macho(kc_path, off)
+                  for idx, (val, _, name) in enumerate(syms):
+                      if "populateAccelConfig" in name:
+                          end_vm = syms[idx + 1][0] if idx + 1 < len(syms) else val + 0x300
+                          size = min(max(end_vm - val, 0x100), 0x400)
+                          off2 = vm_to_off(segs, val)
+                          with open(kc_path, "rb") as f:
+                              f.seek(off2)
+                              code = f.read(size)
+                          write_mini_macho("/tmp/fn.o", val, code)
+                          p = subprocess.run(["objdump", "--macho", "-d", "--no-show-raw-insn", "/tmp/fn.o"], capture_output=True, text=True)
+                          print(f"\n=== INTEL {bid} :: {name} ===")
+                          for line in p.stdout.splitlines():
+                              if re.search(r"0x8\(|orl|movl.*0x", line):
+                                  print(" ", line)
+                          break
+                  break
+
+          # Check IOAccelResource2::fallback, IOAccelResource2::initSurfaceBuffer, IOAccelResource2::allocDataBufferMemory,
+          # and AMDAccelDisplayPipe::validateTransaction / performTransaction, AMDAccelResource::initIOSurface
+          disasm_func("com.apple.iokit.IOAcceleratorFamily2", "__ZN16IOAccelResource28fallbackEv", 0x500)
+          disasm_func("com.apple.iokit.IOAcceleratorFamily2", "__ZN16IOAccelResource217initSurfaceBufferEP14IOAccelSurfacejjjjj", 0x300)
+          disasm_func("com.apple.kext.AMDRadeonX4000", "__ZN34AMDRadeonX4000_AMDAccelDisplayPipe19validateTransactionEP30IOAccelDisplayPipeTransaction2", 0x500)
+          disasm_func("com.apple.kext.AMDRadeonX4000", "__ZN34AMDRadeonX4000_AMDAccelDisplayPipe18performTransactionEP30IOAccelDisplayPipeTransaction2", 0x500)
+          disasm_func("com.apple.kext.AMDRadeonX4000", "__ZN31AMDRadeonX4000_AMDAccelResource13initIOSurfaceEv", 0x400)
+          disasm_func("com.apple.kext.AMDRadeonX4000", "__ZN32AMDRadeonX4000_AMDAccelVidMemory4initEP22IOGraphicsAccelerator2P14IOAccelShared2P16IOAccelResource2yPv", 0x200)
           PYEOF
