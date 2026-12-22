@@ -9,7 +9,7 @@ jobs:
   inspect:
     runs-on: macos-15-intel
     steps:
-      - name: Disassemble exact X4000 and IOAcceleratorFamily2 memory functions
+      - name: Disassemble exact AMDRadeonX4000 memory and resource functions
         run: |
           set -e
           python3 - << 'PYEOF'
@@ -67,8 +67,6 @@ jobs:
                   return syms, segments
 
           def write_mini_macho(out_path, vmaddr, code):
-              # 64-bit Mach-O MH_OBJECT with 1 LC_SEGMENT_64 (72 bytes) + 1 section_64 (80 bytes)
-              # Header = 32 bytes, LC_SEGMENT_64+section_64 = 152 bytes -> fileoff = 184
               hdr = struct.pack("<IIIIIIII", 0xfeedfacf, 0x01000007, 3, 1, 1, 152, 0, 0)
               seg = struct.pack(
                   "<II16sQQQQIIII",
@@ -86,7 +84,6 @@ jobs:
           entries = parse_fileset(kc_path)
           parsed = {}
           sym_map = {}
-          # Load symbols from X4000, IOAcceleratorFamily2, and kernel for complete call resolution
           for bid in ("com.apple.kext.AMDRadeonX4000", "com.apple.iokit.IOAcceleratorFamily2"):
               vm, off = entries[bid]
               syms, segs = parse_macho(kc_path, off)
@@ -119,7 +116,7 @@ jobs:
                       end_vm = syms[idx + 1][0] if idx + 1 < len(syms) else val + 0x400
                       if end_vm <= val:
                           end_vm = val + 0x400
-                      size = min(end_vm - val, 0xd00)
+                      size = min(end_vm - val, 0xe00)
                       off = vm_to_off(segs, val)
                       with open(kc_path, "rb") as f:
                           f.seek(off)
@@ -132,7 +129,7 @@ jobs:
                       dem = subprocess.run(["c++filt", name], capture_output=True, text=True).stdout.strip()
                       print(f"\n==================== {name} ====================")
                       print(f"// {dem} [0x{val:x}..0x{val+size:x}]")
-                      lines = [l for l in p.stdout.splitlines() if re.match(r"^[0-9a-fA-F]+:\s", l)]
+                      lines = [l for l in p.stdout.splitlines() if re.match(r"^\s*[0-9a-fA-F]+:\s", l)]
                       for i, line in enumerate(lines):
                           note = ""
                           m = re.search(r"\b(?:callq?|jmpq?)\s+0x([0-9a-fA-F]+)", line)
@@ -143,7 +140,7 @@ jobs:
                           else:
                               m_rip = re.search(r"(-?0x[0-9a-fA-F]+|\-?\d+)\(%rip\)", line)
                               if m_rip and i + 1 < len(lines):
-                                  next_addr = int(lines[i + 1].split(":")[0], 16)
+                                  next_addr = int(lines[i + 1].strip().split(":")[0], 16)
                                   disp = int(m_rip.group(1), 0)
                                   tgt = next_addr + disp
                                   if tgt in sym_map:
@@ -160,10 +157,10 @@ jobs:
               "__ZN37AMDRadeonX4000_AMDGraphicsAccelerator19populateAccelConfigEP13IOAccelConfig",
               "__ZN31AMDRadeonX4000_AMDAccelResource26configureAllocationOptionsEv",
               "__ZN31AMDRadeonX4000_AMDAccelResource23getMemoryAllocParameterEv",
-              "__ZN31AMDRadeonX4000_AMDAccelResource10initializeEP22IOAccelNewResourceArgsy",
               "__ZN31AMDRadeonX4000_AMDAccelResource11allocMemoryEP14IOAccelShared2",
               "__ZN31AMDRadeonX4000_AMDAccelResource8fallbackEv",
               "__ZN31AMDRadeonX4000_AMDAccelResource7prepareEv",
+              "__ZN31AMDRadeonX4000_AMDAccelResource10initializeEP22IOAccelNewResourceArgsy",
               "__ZN32AMDRadeonX4000_AMDAccelVidMemory13allocPhysicalEv",
               "__ZN32AMDRadeonX4000_AMDAccelMemoryMap7prepareEv",
               "__ZN26AMDRadeonX4000_AMDHWMemory19allocateLargeBlocksEP16AMDMemoryElementyyy15_eOP_ORIGINATOR9_eOP_TYPEb",
@@ -172,14 +169,4 @@ jobs:
           ]
           for fn in x4k_funcs:
               disasm_func("com.apple.kext.AMDRadeonX4000", fn)
-
-          ioa_funcs = [
-              "__ZN16IOAccelResource210initializeEP22IOAccelNewResourceArgsy",
-              "__ZN16IOAccelResource211allocMemoryEP14IOAccelShared2",
-              "__ZN16IOAccelResource219allocFallbackMemoryEv",
-              "__ZN16IOAccelResource27prepareEv",
-              "__ZN22IOGraphicsAccelerator220freeToPrepareMappingEP16IOAccelMemoryMap",
-          ]
-          for fn in ioa_funcs:
-              disasm_func("com.apple.iokit.IOAcceleratorFamily2", fn)
           PYEOF
