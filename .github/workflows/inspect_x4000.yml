@@ -1,0 +1,81 @@
+name: Inspect X4000
+
+on:
+  push:
+    branches: [exp/inspect-x4000]
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: macos-15-intel
+    steps:
+      - name: Inspect AMDRadeonX4000 and IOAcceleratorFamily2
+        run: |
+          set -e
+          X4K="/System/Library/Extensions/AMDRadeonX4000.kext/Contents/MacOS/AMDRadeonX4000"
+          IOA="/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2"
+          ls -lh "$X4K" "$IOA" || true
+          echo "=== X4000 MEMORY/ALLOC/MAP/RES/CONFIG SYMBOLS ==="
+          nm -gU "$X4K" | grep -E "HWMemory|VidMemory|SysMemory|MemoryMap|AccelResource|populateAccelConfig|reserveNDRV|allocateLarge|allocateNonContig|allocPhysical|createVid|createSys|HWVMM|getHWMemory|initVRAM|Unified|pageOff|pageOn|evict|SystemMem|VideoMem" | c++filt | head -n 400
+          echo "=== X4000 RAW MANGLED SYMBOLS (SUBSET) ==="
+          nm -gU "$X4K" | grep -E "HWMemory|VidMemory|SysMemory|MemoryMap|AccelResource|populateAccelConfig|reserveNDRV|allocateLarge|allocateNonContig|allocPhysical|createVid|createSys|getHWMemory|initVRAM" | head -n 250
+          echo "=== IOA FREE/PREPARE/VID/SYS SYMBOLS ==="
+          nm -gU "$IOA" | grep -E "freeToPrepare|createVid|createSys|VidMemory|SysMemory|AccelConfig|Resource2|prepare|allocPhysical|Unified|memory|VRAM|vram" | c++filt | head -n 200
+          mkdir -p /tmp/disasm
+          nm -gU "$X4K" > /tmp/disasm/x4k_syms.txt
+          nm -gU "$IOA" > /tmp/disasm/ioa_syms.txt
+          python3 - << 'PYEOF'
+          import subprocess, re
+
+          def disasm_funcs(bin_path, patterns, out_path):
+              syms = subprocess.check_output(["nm", "-n", bin_path], text=True).splitlines()
+              entries = []
+              for line in syms:
+                  parts = line.split()
+                  if len(parts) >= 3 and parts[1] in ("T", "t"):
+                      entries.append((int(parts[0], 16), parts[2]))
+              matched = []
+              for idx, (addr, name) in enumerate(entries):
+                  if any(re.search(pat, name) for pat in patterns):
+                      end = entries[idx + 1][0] if idx + 1 < len(entries) else addr + 0x400
+                      matched.append((addr, min(end, addr + 0x1200), name))
+              with open(out_path, "w") as out:
+                  for start, end, name in matched:
+                      dem = subprocess.check_output(["c++filt", name], text=True).strip()
+                      out.write(f"\n================ {name}\n================ {dem} [0x{start:x}..0x{end:x}]\n")
+                      dis = subprocess.check_output(
+                          ["objdump", "-d", f"--start-address=0x{start:x}", f"--stop-address=0x{end:x}", bin_path],
+                          text=True, stderr=subprocess.DEVNULL
+                      )
+                      out.write(dis)
+              print(f"Wrote {len(matched)} functions to {out_path}")
+
+          disasm_funcs(
+              "/System/Library/Extensions/AMDRadeonX4000.kext/Contents/MacOS/AMDRadeonX4000",
+              [
+                  r"AMDHWMemory.*(initVRAM|allocateLargeBlocks|allocateNonContiguous|setVirtualSpace|initE)",
+                  r"AMDVIHWMemory.*(getHWMemorySize|getHWMemoryApertureSize|init)",
+                  r"AMDAccelVidMemory.*(allocPhysical|init|create|prepare)",
+                  r"AMDAccelSysMemory.*(allocPhysical|init|create|prepare)",
+                  r"AMDAccelMemoryMap.*(prepare|map|init|alloc)",
+                  r"AMDAccelResource.*(initialize|newMemory|createMemory|prepare|select|alloc|isVid|useSys|vidMem|sysMem)",
+                  r"AMDGraphicsAccelerator.*(populateAccelConfig|createVidMemory|createSysMemory|reserveNDRVSpace)",
+              ],
+              "/tmp/disasm/x4k_disasm.txt"
+          )
+          disasm_funcs(
+              "/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2",
+              [
+                  r"IOGraphicsAccelerator2.*(freeToPrepareMapping|createVidMemory|createSysMemory|start)",
+                  r"IOAccelResource2.*(init|initialize|prepare|alloc|create)",
+                  r"IOAccelMemoryMap.*(prepare)",
+              ],
+              "/tmp/disasm/ioa_disasm.txt"
+          )
+          PYEOF
+          ls -lh /tmp/disasm/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x4k-disasm
+          path: /tmp/disasm/
