@@ -2,8 +2,13 @@ name: Build
 
 on:
   push:
+    branches: ['*']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -17,9 +22,34 @@ jobs:
       - name: Build Release
         run: make zip
 
+      - name: Verify kext binary
+        run: |
+          ls -lh build/Release/UnifiedRed-0.3.0-Release.zip
+          file build/Release/UnifiedRed.kext/Contents/MacOS/UnifiedRed
+
       - uses: actions/upload-artifact@v4
         with:
           name: UnifiedRed
           path: |
             build/*/*.zip
             Lilu.kext
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cp build/Release/UnifiedRed-0.3.0-Release.zip "UnifiedRed-${TAG}.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "UnifiedRed-${TAG}.zip" --clobber
+          else
+            gh release create "$TAG" "UnifiedRed-${TAG}.zip" \
+              --title "UnifiedRed ${TAG} (80 MB UMA Low-VRAM System-Memory Spillover)" \
+              --notes "Kernel-level low-VRAM spillover build for <= 256 MB AMD Stoney Ridge / APU UMA carve-outs:
+          - Auto-4 MB NDRV reservation on <= 256 MB UMA (override with crndrvmb=N)
+          - IOAccelConfig::flags bit 21 (0x00200000) routes general IOAccelResource2 allocations to IOAccelSysMemory via GART (-crnosysmem to disable)
+          - Unblocks native AMDAccelResource::fallback() -> IOAccelSysMemory by clearing kIOAccelResourceOptionNoFallback (0x80) (-crnofallback to disable)
+          - AMDHWMemory::allocateLargeBlocks full-range aperture + 4 KB allocateNonContiguous fallback (-crnolargefix to disable)
+          - Master kill-switch: -crnolowvram"
+          fi
