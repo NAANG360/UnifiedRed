@@ -9,69 +9,198 @@ jobs:
   inspect:
     runs-on: macos-15-intel
     steps:
-      - name: Inspect AMDRadeonX4000 and IOAcceleratorFamily2
+      - name: Extract and disassemble AMDRadeonX4000 and IOAcceleratorFamily2 from KC
         run: |
           set -e
-          X4K="/System/Library/Extensions/AMDRadeonX4000.kext/Contents/MacOS/AMDRadeonX4000"
-          IOA="/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2"
-          ls -lh "$X4K" "$IOA" || true
-          echo "=== X4000 MEMORY/ALLOC/MAP/RES/CONFIG SYMBOLS ==="
-          nm -gU "$X4K" | grep -E "HWMemory|VidMemory|SysMemory|MemoryMap|AccelResource|populateAccelConfig|reserveNDRV|allocateLarge|allocateNonContig|allocPhysical|createVid|createSys|HWVMM|getHWMemory|initVRAM|Unified|pageOff|pageOn|evict|SystemMem|VideoMem" | c++filt | head -n 400
-          echo "=== X4000 RAW MANGLED SYMBOLS (SUBSET) ==="
-          nm -gU "$X4K" | grep -E "HWMemory|VidMemory|SysMemory|MemoryMap|AccelResource|populateAccelConfig|reserveNDRV|allocateLarge|allocateNonContig|allocPhysical|createVid|createSys|getHWMemory|initVRAM" | head -n 250
-          echo "=== IOA FREE/PREPARE/VID/SYS SYMBOLS ==="
-          nm -gU "$IOA" | grep -E "freeToPrepare|createVid|createSys|VidMemory|SysMemory|AccelConfig|Resource2|prepare|allocPhysical|Unified|memory|VRAM|vram" | c++filt | head -n 200
           mkdir -p /tmp/disasm
-          nm -gU "$X4K" > /tmp/disasm/x4k_syms.txt
-          nm -gU "$IOA" > /tmp/disasm/ioa_syms.txt
+          ls -lh /System/Library/KernelCollections/ /Library/KernelCollections/ 2>/dev/null || true
+
           python3 - << 'PYEOF'
-          import subprocess, re
+          import os, re, struct, subprocess
 
-          def disasm_funcs(bin_path, patterns, out_path):
-              syms = subprocess.check_output(["nm", "-n", bin_path], text=True).splitlines()
-              entries = []
-              for line in syms:
-                  parts = line.split()
-                  if len(parts) >= 3 and parts[1] in ("T", "t"):
-                      entries.append((int(parts[0], 16), parts[2]))
+          # Find which KC has AMDRadeonX4000 and IOAcceleratorFamily2
+          kc_candidates = []
+          for root in ("/System/Library/KernelCollections", "/Library/KernelCollections"):
+              if os.path.isdir(root):
+                  for f in sorted(os.listdir(root)):
+                      if f.endswith(".kc"):
+                          kc_candidates.append(os.path.join(root, f))
+          print("KC candidates:", kc_candidates)
+
+          def parse_fileset(kc_path):
+              with open(kc_path, "rb") as f:
+                  magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack("<IIIIIIII", f.read(32))
+                  if magic != 0xfeedfacf:
+                      return {}
+                  entries = {}
+                  for _ in range(ncmds):
+                      pos = f.tell()
+                      cmd, cmdsize = struct.unpack("<II", f.read(8))
+                      if cmd == 0x80000035:  # LC_FILESET_ENTRY
+                          vmaddr, fileoff, str_off, _res = struct.unpack("<QQII", f.read(24))
+                          f.seek(pos + str_off)
+                          raw = f.read(cmdsize - str_off)
+                          name = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+                          entries[name] = (vmaddr, fileoff)
+                      f.seek(pos + cmdsize)
+                  return entries
+
+          def parse_macho_symtab_and_text(kc_path, base_off):
+              with open(kc_path, "rb") as f:
+                  f.seek(base_off)
+                  magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack("<IIIIIIII", f.read(32))
+                  if magic != 0xfeedfacf:
+                      return [], []
+                  symoff = nsyms = stroff = strsize = 0
+                  segments = []
+                  for _ in range(ncmds):
+                      pos = f.tell()
+                      cmd, cmdsize = struct.unpack("<II", f.read(8))
+                      if cmd == 0x19:  # LC_SEGMENT_64
+                          segname = f.read(16).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+                          vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, segflags = struct.unpack("<QQQQIIII", f.read(48))
+                          segments.append((segname, vmaddr, vmsize, fileoff, filesize))
+                      elif cmd == 0x2:  # LC_SYMTAB
+                          symoff, nsyms, stroff, strsize = struct.unpack("<IIII", f.read(16))
+                      f.seek(pos + cmdsize)
+                  # Read symbols (nlist_64: 16 bytes each)
+                  f.seek(stroff)
+                  strtab = f.read(strsize)
+                  f.seek(symoff)
+                  symdata = f.read(nsyms * 16)
+                  syms = []
+                  for i in range(nsyms):
+                      n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", symdata, i * 16)
+                      if n_value == 0:
+                          continue
+                      if n_strx < len(strtab):
+                          end = strtab.find(b"\x00", n_strx)
+                          if end == -1:
+                              end = len(strtab)
+                          name = strtab[n_strx:end].decode("utf-8", errors="replace")
+                          syms.append((n_value, n_type, name))
+                  syms.sort(key=lambda x: x[0])
+                  return syms, segments
+
+          def vm_to_fileoff(segments, addr):
+              for segname, vmaddr, vmsize, fileoff, filesize in segments:
+                  if vmaddr <= addr < vmaddr + filesize:
+                      return fileoff + (addr - vmaddr)
+              return None
+
+          def disasm_bytes(kc_path, segments, start_vm, end_vm):
+              off = vm_to_fileoff(segments, start_vm)
+              if off is None:
+                  return f"  [cannot map 0x{start_vm:x}]\n"
+              size = max(0, min(end_vm - start_vm, 0x1400))
+              with open(kc_path, "rb") as f:
+                  f.seek(off)
+                  code = f.read(size)
+              tmp = "/tmp/fn.bin"
+              with open(tmp, "wb") as bf:
+                  bf.write(code)
+              # Use llvm-objdump / objdump for x86_64 raw binary disassembly
+              p = subprocess.run(
+                  ["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", f"--adjust-vma=0x{start_vm:x}", tmp],
+                  capture_output=True, text=True
+              )
+              if p.returncode == 0 and p.stdout.strip():
+                  return p.stdout
+              # Fallback: xcrun llvm-objdump
+              p2 = subprocess.run(
+                  ["xcrun", "objdump", "--triple=x86_64-apple-darwin", "-D", "-b", "binary", f"--adjust-vma=0x{start_vm:x}", tmp],
+                  capture_output=True, text=True
+              )
+              return p2.stdout or p.stderr or p2.stderr
+
+          def annotate_calls(dis_text, sym_map):
+              out_lines = []
+              for line in dis_text.splitlines():
+                  m = re.search(r"(?:callq?|jmpq?)\s+0x([0-9a-fA-F]+)", line)
+                  if m:
+                      target = int(m.group(1), 16)
+                      if target in sym_map:
+                          line += f"    ; {sym_map[target]}"
+                  out_lines.append(line)
+              return "\n".join(out_lines) + "\n"
+
+          targets = {
+              "com.apple.kext.AMDRadeonX4000": (
+                  "x4k",
+                  [
+                      r"AMDHWMemory.*(initVRAM|allocateLargeBlocks|allocateNonContiguous|allocateContiguous|allocateMemory|setVirtualSpace|initE)",
+                      r"AMDVIHWMemory.*(getHWMemorySize|getHWMemoryApertureSize|init)",
+                      r"AMDAccelVidMemory.*(allocPhysical|deallocPhysical|init|prepare|create|allocate)",
+                      r"AMDAccelSysMemory.*(allocPhysical|deallocPhysical|init|prepare|create|allocate)",
+                      r"AMDAccelMemoryMap.*(prepare|map|init|alloc)",
+                      r"AMDAccelResource.*(initialize|newMemory|createMemory|prepare|select|alloc|isVid|useSys|vidMem|sysMem|initWith|newResource|pageOnOff)",
+                      r"AMDGraphicsAccelerator.*(populateAccelConfig|createVidMemory|createSysMemory|reserveNDRVSpace|newResource)",
+                  ],
+              ),
+              "com.apple.iokit.IOAcceleratorFamily2": (
+                  "ioa",
+                  [
+                      r"IOGraphicsAccelerator2.*(freeToPrepareMapping|createVidMemory|createSysMemory|allocateMemory|allocVid|allocSys|reclaim)",
+                      r"IOAccelResource2.*(init|initialize|prepare|alloc|create|newMemory|makeResident)",
+                      r"IOAccelMemoryMap.*(prepare|map|init)",
+                      r"IOAccelVidMemory.*(prepare|allocPhysical|init)",
+                      r"IOAccelSysMemory.*(prepare|allocPhysical|init)",
+                      r"IOAccelOrphanedVidMemoryPool.*(init|freeWaitToPrepare|prune)",
+                  ],
+              ),
+          }
+
+          found_any = {}
+          all_sym_map = {}
+          kc_map = {}
+          for kc in kc_candidates:
+              entries = parse_fileset(kc)
+              print(f"{kc}: {len(entries)} kexts")
+              for bid in targets:
+                  if bid in entries:
+                      kc_map[bid] = (kc, entries[bid][0], entries[bid][1])
+                      print(f"  FOUND {bid} in {kc} vm=0x{entries[bid][0]:x} off=0x{entries[bid][1]:x}")
+
+          # First gather symbols from both kexts (and kernel/other kexts if easy) for call annotation
+          parsed = {}
+          for bid, (kc, vmaddr, fileoff) in kc_map.items():
+              syms, segs = parse_macho_symtab_and_text(kc, fileoff)
+              parsed[bid] = (kc, syms, segs)
+              print(f"Parsed {bid}: {len(syms)} symbols, {len(segs)} segments")
+              for val, ntype, name in syms:
+                  all_sym_map[val] = name
+
+          for bid, (prefix, patterns) in targets.items():
+              if bid not in parsed:
+                  print(f"MISSING {bid}")
+                  continue
+              kc, syms, segs = parsed[bid]
+              # Write full symbol list
+              with open(f"/tmp/disasm/{prefix}_syms.txt", "w") as sf:
+                  for val, ntype, name in syms:
+                      sf.write(f"{val:016x} {ntype:02x} {name}\n")
+
+              # Print filtered symbols to stdout for quick visibility
+              print(f"\n=== MATCHING SYMBOLS IN {bid} ===")
               matched = []
-              for idx, (addr, name) in enumerate(entries):
+              for idx, (val, ntype, name) in enumerate(syms):
                   if any(re.search(pat, name) for pat in patterns):
-                      end = entries[idx + 1][0] if idx + 1 < len(entries) else addr + 0x400
-                      matched.append((addr, min(end, addr + 0x1200), name))
-              with open(out_path, "w") as out:
-                  for start, end, name in matched:
-                      dem = subprocess.check_output(["c++filt", name], text=True).strip()
-                      out.write(f"\n================ {name}\n================ {dem} [0x{start:x}..0x{end:x}]\n")
-                      dis = subprocess.check_output(
-                          ["objdump", "-d", f"--start-address=0x{start:x}", f"--stop-address=0x{end:x}", bin_path],
-                          text=True, stderr=subprocess.DEVNULL
-                      )
-                      out.write(dis)
-              print(f"Wrote {len(matched)} functions to {out_path}")
+                      end_vm = syms[idx + 1][0] if idx + 1 < len(syms) else val + 0x400
+                      if end_vm <= val:
+                          end_vm = val + 0x400
+                      matched.append((val, end_vm, name))
+              print(f"Total matched in {bid}: {len(matched)}")
+              for val, end_vm, name in matched[:150]:
+                  print(f"  0x{val:x} (len=0x{end_vm-val:x}) {name}")
 
-          disasm_funcs(
-              "/System/Library/Extensions/AMDRadeonX4000.kext/Contents/MacOS/AMDRadeonX4000",
-              [
-                  r"AMDHWMemory.*(initVRAM|allocateLargeBlocks|allocateNonContiguous|setVirtualSpace|initE)",
-                  r"AMDVIHWMemory.*(getHWMemorySize|getHWMemoryApertureSize|init)",
-                  r"AMDAccelVidMemory.*(allocPhysical|init|create|prepare)",
-                  r"AMDAccelSysMemory.*(allocPhysical|init|create|prepare)",
-                  r"AMDAccelMemoryMap.*(prepare|map|init|alloc)",
-                  r"AMDAccelResource.*(initialize|newMemory|createMemory|prepare|select|alloc|isVid|useSys|vidMem|sysMem)",
-                  r"AMDGraphicsAccelerator.*(populateAccelConfig|createVidMemory|createSysMemory|reserveNDRVSpace)",
-              ],
-              "/tmp/disasm/x4k_disasm.txt"
-          )
-          disasm_funcs(
-              "/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2",
-              [
-                  r"IOGraphicsAccelerator2.*(freeToPrepareMapping|createVidMemory|createSysMemory|start)",
-                  r"IOAccelResource2.*(init|initialize|prepare|alloc|create)",
-                  r"IOAccelMemoryMap.*(prepare)",
-              ],
-              "/tmp/disasm/ioa_disasm.txt"
-          )
+              # Disassemble matched functions
+              with open(f"/tmp/disasm/{prefix}_disasm.txt", "w") as df:
+                  for val, end_vm, name in matched:
+                      dem = subprocess.run(["c++filt", name], capture_output=True, text=True).stdout.strip()
+                      df.write(f"\n================ {name}\n================ {dem} [0x{val:x}..0x{end_vm:x}]\n")
+                      dis = disasm_bytes(kc, segs, val, end_vm)
+                      df.write(annotate_calls(dis, all_sym_map))
+              print(f"Wrote /tmp/disasm/{prefix}_disasm.txt")
           PYEOF
           ls -lh /tmp/disasm/
 
