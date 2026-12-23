@@ -516,6 +516,12 @@ static uint32_t regLogged, regAccesses;
 static bool regLogIntsOff, pipeGuard, regLogAll;
 static bool lbFixOff;    // -crnolbfix, see wrapRegWrite32
 static uint32_t lbFixes;
+// DDC hardware I2C guard: lines (bit = 0-based line) that i2c.doReadEDID switched to hardware I2C mode.
+// -crnoddcprep disables both setup and guard; -crnoddcmaskguard disables only the guard.
+static int ddcPrepOff = -1;
+static int ddcMaskGuardOff = -1;
+static uint32_t ddcHwLines;
+static uint32_t ddcMaskGuards;
 // DP colour depth of the link the firmware left running (DP_PIXEL_FORMAT.DP_COMPONENT_DEPTH: 0 = 6, 1 = 8, 2 = 10,
 // 3 = 12 bpc), 0xFF = unknown; see initDisplayRegs. -crnobpccap disables the cap.
 static uint8_t bootDpDepth = 0xFF;
@@ -3622,6 +3628,47 @@ static void hpdPolarityFix() {
 	}
 }
 
+// Keep DDC lines switched to hardware I2C mode by i2c.doReadEDID from falling back to GPIO mode
+// (DC_GPIO_DDCn_MASK bits 0 and 8, 0x101). On the HP 15-bw094au (Stoney Ridge), DC_GPIO_DDC2_MASK (0x486C)
+// reverted 0xf400000 -> 0xf400101 between doReadEDID calls while macOS logged random EDID checksum failures.
+// -crnoddcprep or -crnoddcmaskguard disables.
+static uint32_t ddcMaskFilterWrite32(uint32_t dword, uint32_t value, bool viaAtom) {
+	if (ddcPrepOff > 0 || ddcMaskGuardOff > 0)
+		return value;
+	if (dword < 0x4868 || dword > 0x487C || ((dword - 0x4868) & 3))
+		return value;
+	uint32_t line = (dword - 0x4868) >> 2;
+	if (!(__atomic_load_n(&ddcHwLines, __ATOMIC_RELAXED) & (1U << line)) || !(value & 0x101U))
+		return value;
+	uint32_t fixed = value & ~0x101U;
+	uint32_t n = __atomic_fetch_add(&ddcMaskGuards, 1, __ATOMIC_RELAXED);
+	if (n < 16)
+		diskLogEvent("hdmi: blocked DDC%u pad mask GPIO write (%s): %x -> %x (write #%u)",
+			line + 1, viaAtom ? "ATOM" : "driver", value, fixed, n + 1);
+	return fixed;
+}
+
+static void ddcMaskGuard() {
+	if (!gpuMmio || ddcPrepOff > 0 || ddcMaskGuardOff > 0)
+		return;
+	uint32_t lines = __atomic_load_n(&ddcHwLines, __ATOMIC_RELAXED);
+	if (!lines)
+		return;
+	static uint32_t logged;
+	for (uint32_t line = 0; line < 6; line++) {
+		if (!(lines & (1U << line)))
+			continue;
+		uint32_t reg = 0x4868 + 4 * line;
+		uint32_t mask = gpuMmio[reg];
+		if (mask != 0xFFFFFFFFU && (mask & 0x101U)) {
+			gpuMmio[reg] = mask & ~0x101U;
+			if (logged++ < 16)
+				diskLogEvent("hdmi: watcher restored DDC%u pad mask to hw I2C: %x -> %x (speed %x setup %x)",
+					line + 1, mask, gpuMmio[reg], gpuMmio[0x16DE + 2 * line], gpuMmio[0x16DF + 2 * line]);
+		}
+	}
+}
+
 // One line per framebuffer: connector type, whether a display is attached (an IODisplayConnect child), and the
 // current mode's pixel count and clock. Other children: class (name), two levels deep.
 static void describeChildren(IORegistryEntry *entry, int depth, char *buf, size_t size) {
@@ -4609,8 +4656,10 @@ void CRDriver::watcherThread(void *arg, wait_result_t) {
 				backlightPanelsInject();
 		}
 
-		if (!__atomic_load_n(&gpuSleeping, __ATOMIC_RELAXED))
+		if (!__atomic_load_n(&gpuSleeping, __ATOMIC_RELAXED)) {
 			hpdPolarityFix();
+			ddcMaskGuard();
+		}
 
 		// The registry walk below: every second during start-up, every 10 s once Metal is drawing.
 		if (tick % 2 || (desktopRunning() && tick % 20)) {
@@ -5223,10 +5272,12 @@ namespace {
 		// 1746940180). Do what Linux DC does for the line (hw_gpio GPIO_MODE_HARDWARE, dce_i2c_hw set_speed and
 		// setup_engine): pads to hardware, PRESCALE = (reference / XTAL_REF_DIV) / 100 kHz with THRESHOLD 2, and
 		// ENABLE with TIME_LIMIT 255. Apple passes the 0-based line. -crnoddcprep leaves the lines alone.
+		uint32_t ddcGuardedReg = Dce8Map::None, ddcGuardedLine = 0;
 		if (gpuMmio && !strcmp(stages[N].name, "i2c.doReadEDID") && (arg & 0xFF) < 6) {
-			static int ddcPrepOff = -1;
 			if (ddcPrepOff < 0)
 				ddcPrepOff = checkKernelArgument("-crnoddcprep") ? 1 : 0;
+			if (ddcMaskGuardOff < 0)
+				ddcMaskGuardOff = checkKernelArgument("-crnoddcmaskguard") ? 1 : 0;
 			uint32_t line = arg & 0xFF;
 			uint32_t speedReg = 0x16DE + 2 * line, setupReg = speedReg + 1, maskReg = 0x4868 + 4 * line, timeBase = 0x13B;
 			// GCN 2: these are DCE 11.2 offsets (DC_I2C_DDCn_SPEED/SETUP, DC_GPIO_DDCn_MASK, MICROSECOND_TIME_BASE_DIV);
@@ -5253,6 +5304,11 @@ namespace {
 				}
 				if (!(setup & 0x40))
 					newSetup = (setup & 0x00FFFFFFU) | (255U << 24) | 0x40;
+				if (!gcn2Gpu && !ddcMaskGuardOff) {
+					__atomic_fetch_or(&ddcHwLines, 1U << line, __ATOMIC_RELAXED);
+					ddcGuardedReg = maskReg;
+					ddcGuardedLine = line;
+				}
 				if (newMask != mask)
 					gpuMmio[maskReg] = newMask;
 				if (newSpeed != speed)
@@ -5276,6 +5332,16 @@ namespace {
 		auto ret = FunctionCast(wrapStage<N>, stages[N].org)(a, b, c, d, e, f);
 		if (mmSkip)
 			gcn2MmSlots(a, mmSaved, true);
+		if (ddcGuardedReg != Dce8Map::None && gpuMmio) {
+			uint32_t after = gpuMmio[ddcGuardedReg];
+			if (after != 0xFFFFFFFFU && (after & 0x101U)) {
+				gpuMmio[ddcGuardedReg] = after & ~0x101U;
+				static uint32_t postLogged;
+				if (postLogged++ < 16)
+					diskLogEvent("hdmi: DDC%u pad mask reverted during doReadEDID: %x -> %x (restored hw I2C)",
+						ddcGuardedLine + 1, after, gpuMmio[ddcGuardedReg]);
+			}
+		}
 		if (!strcmp(stages[N].name, "initializeProjectDependentResources"))
 			controllerReady = true;
 		if (!strcmp(stages[N].name, "accel.populateAccelConfig") && b && lowVramActive() &&
@@ -9300,17 +9366,27 @@ uint32_t CRDriver::wrapRead8(void *that, uint32_t offset) {
 }
 
 void CRDriver::wrapWrite16(void *that, uint32_t offset, uint32_t value) {
-	if (dce8Remap &&
-		!dce8Translate(offset, true, value, reinterpret_cast<mach_vm_address_t>(__builtin_return_address(0))))
-		return;
+	auto ra = reinterpret_cast<mach_vm_address_t>(__builtin_return_address(0));
+	if (dce8Remap) {
+		if (!dce8Translate(offset, true, value, ra))
+			return;
+	} else if ((offset & 2u) == 0) {
+		value = ddcMaskFilterWrite32(offset >> 2, value, fromAtom(ra));
+	}
 	if (!(regAccess(RegWrite, offset & ~3u, 16, value) & RegBlocked))
 		FunctionCast(wrapWrite16, callback->orgWrite16)(that, offset, value);
 }
 
 void CRDriver::wrapWrite8(void *that, uint32_t offset, uint32_t value) {
-	if (dce8Remap &&
-		!dce8Translate(offset, true, value, reinterpret_cast<mach_vm_address_t>(__builtin_return_address(0))))
-		return;
+	auto ra = reinterpret_cast<mach_vm_address_t>(__builtin_return_address(0));
+	if (dce8Remap) {
+		if (!dce8Translate(offset, true, value, ra))
+			return;
+	} else if ((offset & 3u) <= 1u && (value & 1u)) {
+		uint32_t shifted = value << ((offset & 3u) * 8u);
+		uint32_t filtered = ddcMaskFilterWrite32(offset >> 2, shifted, fromAtom(ra));
+		value = (filtered >> ((offset & 3u) * 8u)) & 0xFFu;
+	}
 	if (!(regAccess(RegWrite, offset & ~3u, 8, value) & RegBlocked))
 		FunctionCast(wrapWrite8, callback->orgWrite8)(that, offset, value);
 }
@@ -9380,6 +9456,7 @@ void CRDriver::wrapRegWrite32(void *that, uint32_t offset, uint32_t value) {
 			__atomic_fetch_add(&bpcCaps, 1, __ATOMIC_RELAXED);
 		}
 	}
+	value = ddcMaskFilterWrite32(offset >> 2, value, fromAtom(reinterpret_cast<mach_vm_address_t>(__builtin_return_address(0))));
 	if (!(regAccess(RegWrite, offset, 0, value) & RegBlocked))
 		FunctionCast(wrapRegWrite32, callback->orgRegWrite32)(that, offset, value);
 }
