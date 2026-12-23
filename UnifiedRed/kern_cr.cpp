@@ -5359,7 +5359,7 @@ namespace {
 
 #define CR_WRAP(n) reinterpret_cast<mach_vm_address_t>(wrapStage<n>)
 	void routeStages(KernelPatcher &patcher, size_t index, mach_vm_address_t slide, size_t size, TraceKext kext) {
-		static_assert(arrsize(stages) == 225, "one wrapper per stage");
+		static_assert(arrsize(stages) == 226, "one wrapper per stage");
 		mach_vm_address_t wrappers[] {
 			CR_WRAP(0), CR_WRAP(1), CR_WRAP(2), CR_WRAP(3), CR_WRAP(4), CR_WRAP(5), CR_WRAP(6), CR_WRAP(7),
 			CR_WRAP(8), CR_WRAP(9), CR_WRAP(10), CR_WRAP(11), CR_WRAP(12), CR_WRAP(13), CR_WRAP(14), CR_WRAP(15),
@@ -5390,6 +5390,7 @@ namespace {
 			CR_WRAP(201), CR_WRAP(202), CR_WRAP(203), CR_WRAP(204), CR_WRAP(205), CR_WRAP(206), CR_WRAP(207), CR_WRAP(208),
 			CR_WRAP(209), CR_WRAP(210), CR_WRAP(211), CR_WRAP(212), CR_WRAP(213), CR_WRAP(214), CR_WRAP(215), CR_WRAP(216),
 			CR_WRAP(217), CR_WRAP(218), CR_WRAP(219), CR_WRAP(220), CR_WRAP(221), CR_WRAP(222), CR_WRAP(223), CR_WRAP(224),
+			CR_WRAP(225),
 		};
 		for (size_t i = 0; i < arrsize(stages); i++) {
 			if (stages[i].kext != kext)
