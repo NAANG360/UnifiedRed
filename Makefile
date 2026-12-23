@@ -50,8 +50,8 @@ TARGET  := -target x86_64-apple-macos$(MIN_MACOS) -isysroot $(SDKROOT)
 EXTRA_INC :=
 EXTRA_CXX :=
 else
-CC      ?= clang
-CXX     ?= clang++
+CC      := clang
+CXX     := clang++
 LD64    ?= /opt/cctools/bin/x86_64-apple-darwin-ld
 DISPATCH_LIB ?= /opt/dispatch/lib
 TARGET  := -target x86_64-apple-macos$(MIN_MACOS)
