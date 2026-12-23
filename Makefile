@@ -1,7 +1,7 @@
 #
 #  UnifiedRed build
 #
-#  Builds the kext with plain clang on macOS (no Xcode project needed).
+#  Builds the kext with plain clang on macOS or Linux (no Xcode project needed).
 #  Run ./scripts/bootstrap.sh once first to fetch Lilu.kext and MacKernelSDK.
 #
 #    make            Release build -> build/Release/UnifiedRed.kext
@@ -17,15 +17,16 @@ MIN_MACOS      := 11.0
 # The commit, in the disk log header (which build wrote a log).
 GIT_COMMIT     := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
+UNAME_S  := $(shell uname -s)
 SRC_DIR  := $(PRODUCT_NAME)
 KSDK     := MacKernelSDK
 LILU_SDK := Lilu.kext/Contents/Resources
 
 ifeq ($(DEBUG),1)
-CONFIG  := Debug
+CONFIG   := Debug
 OPTFLAGS := -O0 -g -DDEBUG=1
 else
-CONFIG  := Release
+CONFIG   := Release
 OPTFLAGS := -Os
 endif
 
@@ -34,12 +35,6 @@ OBJ_DIR   := $(BUILD_DIR)/obj
 KEXT      := $(BUILD_DIR)/$(PRODUCT_NAME).kext
 BINARY    := $(KEXT)/Contents/MacOS/$(PRODUCT_NAME)
 
-SDKROOT ?= $(shell xcrun --sdk macosx --show-sdk-path)
-CC      := xcrun clang
-CXX     := xcrun clang++
-
-TARGET := -target x86_64-apple-macos$(MIN_MACOS) -isysroot $(SDKROOT)
-
 DEFINES := \
 	-DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
 	-DPRODUCT_NAME=$(PRODUCT_NAME) \
@@ -47,16 +42,37 @@ DEFINES := \
 	-DMODULE_NAME=$(MODULE_NAME) \
 	-DCR_COMMIT=$(GIT_COMMIT)
 
+ifeq ($(UNAME_S),Darwin)
+SDKROOT ?= $(shell xcrun --sdk macosx --show-sdk-path)
+CC      := xcrun clang
+CXX     := xcrun clang++
+TARGET  := -target x86_64-apple-macos$(MIN_MACOS) -isysroot $(SDKROOT)
+EXTRA_INC :=
+EXTRA_CXX :=
+else
+CC      ?= clang
+CXX     ?= clang++
+LD64    ?= /opt/cctools/bin/x86_64-apple-darwin-ld
+DISPATCH_LIB ?= /opt/dispatch/lib
+TARGET  := -target x86_64-apple-macos$(MIN_MACOS)
+RES_INC := $(shell $(CC) -print-resource-dir)/include
+EXTRA_INC := -isystem $(RES_INC)
+DEFINES += -D__APPLE_CC__=6000
+# Prevent Linux clang from emitting __cxa_atexit, which XNU does not export.
+EXTRA_CXX := -nostdinc++ -fno-use-cxa-atexit -fno-register-global-dtors-with-atexit \
+	-mllvm -disable-atexit-based-global-dtor-lowering
+endif
+
 # Mirrors the flags acidanthera's Lilu plugins use in their Xcode projects.
 COMMON_FLAGS := $(TARGET) $(OPTFLAGS) $(DEFINES) \
 	-mkernel -nostdinc -nostdlib -fno-builtin -fno-common -static \
 	-mmmx -msse -msse2 -msse3 -mssse3 -mfpmath=sse \
 	-fno-asynchronous-unwind-tables -fno-stack-protector \
-	-I$(KSDK)/Headers -I$(LILU_SDK) -I$(SRC_DIR) \
+	$(EXTRA_INC) -I$(KSDK)/Headers -I$(LILU_SDK) -I$(SRC_DIR) \
 	-Wall -Wno-unknown-warning-option -Wno-ossharedptr-misuse -Wno-vla -Wno-c99-designator
 
 CFLAGS   := $(COMMON_FLAGS) -std=c11
-CXXFLAGS := $(COMMON_FLAGS) -std=c++17 -fapple-kext -fno-rtti -fno-exceptions
+CXXFLAGS := $(COMMON_FLAGS) -std=c++17 -fapple-kext -fno-rtti -fno-exceptions $(EXTRA_CXX)
 
 LDFLAGS := $(TARGET) -Xlinker -kext -nostdlib -static \
 	-L$(KSDK)/Library/x86_64 -lkmodc++ -lkmod -lcc_kext
@@ -87,14 +103,24 @@ $(OBJ_DIR)/%.c.o: %.c | $(OBJ_DIR)
 
 $(BINARY): $(OBJS)
 	@mkdir -p $(dir $@)
+ifeq ($(UNAME_S),Darwin)
 	$(CXX) $(LDFLAGS) $(OBJS) -o $@
+else
+	LD_LIBRARY_PATH=$(DISPATCH_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} $(LD64) \
+		-arch x86_64 -kext -platform_version macos $(MIN_MACOS) $(MIN_MACOS) \
+		-o $@ $(OBJS) $(KSDK)/Library/universal/libkmodc++.a $(KSDK)/Library/x86_64/libkmod.a
+endif
 
 $(KEXT)/Contents/Info.plist: $(SRC_DIR)/Info.plist.in Makefile
 	@mkdir -p $(dir $@)
 	sed -e 's/@PRODUCT_NAME@/$(PRODUCT_NAME)/g' \
 	    -e 's/@MODULE_NAME@/$(MODULE_NAME)/g' \
 	    -e 's/@MODULE_VERSION@/$(MODULE_VERSION)/g' $< > $@
+ifeq ($(UNAME_S),Darwin)
 	plutil -lint $@
+else
+	python3 -c "import plistlib; plistlib.load(open('$@', 'rb'))"
+endif
 
 # The firmware's licence travels with the binary that contains it.
 $(KEXT)/Contents/Resources/LICENSE.amdgpu: firmware/LICENSE.amdgpu
