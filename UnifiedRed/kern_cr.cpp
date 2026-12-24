@@ -3704,8 +3704,9 @@ static void logEdidBlock(const char *tag, uint32_t id, const uint8_t *buf, uint3
 		buf[126], buf[127], sum & 0xFF, (sum & 0xFF) == 0 ? "ok" : "BAD");
 }
 
-static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req) {
-	if (!vbiosOwner || !req || !req->replyBuffer || req->replyBytes < 128)
+static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req, uint32_t origReplyBytes) {
+	uint32_t wantBytes = req && req->replyBytes >= 128 ? req->replyBytes : origReplyBytes;
+	if (!vbiosOwner || !req || !req->replyBuffer || wantBytes < 128)
 		return false;
 	auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL01,override-no-edid"));
 	if (!prop || prop->getLength() < 128)
@@ -3717,7 +3718,7 @@ static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req) {
 		off = reinterpret_cast<const uint8_t *>(req->sendBuffer)[0];
 	if (off >= srcLen || srcLen - off < 128)
 		return false;
-	uint32_t copyLen = req->replyBytes;
+	uint32_t copyLen = wantBytes;
 	if (copyLen > srcLen - off)
 		copyLen = srcLen - off;
 	memcpy(reinterpret_cast<void *>(req->replyBuffer), src + off, copyLen);
@@ -5022,8 +5023,8 @@ namespace {
 		{"__ZN14AMDFramebuffer12requestProbeEj", "fb.requestProbe", InFramebuffer, false, false, 0, 1},
 		{"__ZN14AMDFramebuffer22canDetectNewConnectionEv", "fb.canDetect", InFramebuffer, false, false, 0},
 		{"__ZN14AMDFramebuffer19updateConnectorInfoEv", "fb.updateConnectorInfo", InFramebuffer, false, false, 0},
-		{"__ZN14AMDFramebuffer12doI2CRequestEiP12IOI2CRequest", "fb.doI2CRequest", InFramebuffer, true, false, 0, 1},
-		{"__ZN14ATIFramebuffer12doI2CRequestEiP12IOI2CRequest", "ati.doI2CRequest", InSupport, true, false, 0, 1},
+		{"__ZN14AMDFramebuffer12doI2CRequestEjP14IOI2CBusTimingP12IOI2CRequest", "fb.doI2CRequest", InFramebuffer, true, false, 0, 1},
+		{"__ZN14AMDFramebuffer14readI2cMessageEjP13ConnectorInfoP12IOI2CRequest", "fb.readI2cMessage", InFramebuffer, true, false, 0, 1},
 		{"__ZN13ATIController18doConnectionsProbeEv", "ctl.doConnectionsProbe", InSupport, false, false, 0},
 		{"__ZN13ATIController17getConnectedFlagsEv", "ctl.connectedFlags", InSupport, false, false, 0},
 		{"__ZN17AMD9500Controller11turnOnDigonEb", "turnOnDigon", InController, false, false, 0, 1},
@@ -5333,9 +5334,11 @@ namespace {
 		// 1746940180). Do what Linux DC does for the line (hw_gpio GPIO_MODE_HARDWARE, dce_i2c_hw set_speed and
 		// setup_engine): pads to hardware, PRESCALE = (reference / XTAL_REF_DIV) / 100 kHz with THRESHOLD 2, and
 		// ENABLE with TIME_LIMIT 255. Apple passes the 0-based line. -crnoddcprep leaves the lines alone.
+		bool isFbI2c = !strcmp(stages[N].name, "fb.doI2CRequest") || !strcmp(stages[N].name, "fb.readI2cMessage");
+		uint32_t origI2cReplyBytes = (isFbI2c && d) ? static_cast<const IOI2CRequest *>(d)->replyBytes : 0;
 		if (gpuMmio && !strcmp(stages[N].name, "i2c.doReadEDID") && (arg & 0xFF) < 6) {
 			ddcPrepLine(arg & 0xFF, "doReadEDID");
-		} else if (gpuMmio && (!strcmp(stages[N].name, "fb.doI2CRequest") || !strcmp(stages[N].name, "ati.doI2CRequest"))) {
+		} else if (gpuMmio && isFbI2c) {
 			uint32_t lines = __atomic_load_n(&ddcPreppedLines, __ATOMIC_RELAXED);
 			for (uint32_t line = 0; line < 6; line++)
 				if (lines & (1U << line))
@@ -5351,21 +5354,22 @@ namespace {
 		auto ret = FunctionCast(wrapStage<N>, stages[N].org)(a, b, c, d, e, f);
 		if (mmSkip)
 			gcn2MmSlots(a, mmSaved, true);
-		if ((!strcmp(stages[N].name, "fb.doI2CRequest") || !strcmp(stages[N].name, "ati.doI2CRequest")) && c) {
-			auto *req = static_cast<IOI2CRequest *>(c);
-			bool isEdid = req->replyBuffer && req->replyBytes >= 128 && (req->replyAddress & 0xFE) == 0xA0;
+		if (isFbI2c && d) {
+			auto *req = static_cast<IOI2CRequest *>(d);
+			uint32_t wantBytes = req->replyBytes >= 128 ? req->replyBytes : origI2cReplyBytes;
+			bool isEdid = req->replyBuffer && wantBytes >= 128 && (req->replyAddress & 0xFE) == 0xA0;
 			uint32_t off = (req->sendBuffer && req->sendBytes >= 1) ? reinterpret_cast<const uint8_t *>(req->sendBuffer)[0] : 0;
 			static uint32_t i2cReqLogged;
 			if (i2cReqLogged++ < 24) {
-				diskLogEvent("hdmi: %s(bus %u) ret=%x res=%x send=%x/%u(off=%u) reply=%x/%u",
+				diskLogEvent("hdmi: %s(bus %u) ret=%x res=%x send=%x/%u(off=%u) reply=%x/%u(want=%u)",
 					stages[N].name, arg, static_cast<uint32_t>(ret), static_cast<uint32_t>(req->result),
-					req->sendAddress, req->sendBytes, off, req->replyAddress, req->replyBytes);
-				if (isEdid && ret == 0 && req->result == 0)
+					req->sendAddress, req->sendBytes, off, req->replyAddress, req->replyBytes, origI2cReplyBytes);
+				if (isEdid && ret == 0 && req->result == 0 && req->replyBytes >= 128)
 					logEdidBlock(stages[N].name, arg, reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes);
 			}
 			if (isEdid && (ret != 0 || req->result != 0 ||
 				!edidBlockValid(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, off))) {
-				if (tryFallbackEdid(stages[N].name, arg, req))
+				if (tryFallbackEdid(stages[N].name, arg, req, origI2cReplyBytes))
 					ret = kIOReturnSuccess;
 			}
 		}
