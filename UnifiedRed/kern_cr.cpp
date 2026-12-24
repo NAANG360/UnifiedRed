@@ -3731,6 +3731,70 @@ static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req, ui
 	return true;
 }
 
+static int detectedEdidOff = -1;
+
+static int findEdidHeaderOffset(const uint8_t *p) {
+	static const uint8_t hdr[8] {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+	static const int offs[] {0, 4, 8, 12, 16};
+	for (int off : offs) {
+		int match = 0;
+		for (int i = 0; i < 8; i++)
+			if (p[off + i] == hdr[i])
+				match++;
+		if (match >= 6)
+			return off;
+	}
+	return -1;
+}
+
+static void inspectAndFixEdidPtr(const char *tag, uint32_t id, uint32_t hintBlock, void *edidPtr, uint64_t &ret) {
+	uintptr_t addr = reinterpret_cast<uintptr_t>(edidPtr);
+	if (!edidPtr || addr < 0xFFFF800000000000ULL)
+		return;
+	auto *p = static_cast<uint8_t *>(edidPtr);
+	int hdrOff = findEdidHeaderOffset(p);
+	bool isBlock0 = (hdrOff >= 0);
+	if (hdrOff >= 0)
+		__atomic_store_n(&detectedEdidOff, hdrOff, __ATOMIC_RELAXED);
+	int off = (hdrOff >= 0) ? hdrOff : __atomic_load_n(&detectedEdidOff, __ATOMIC_RELAXED);
+	int logOff = (off >= 0) ? off : 0;
+	uint32_t sum = 0;
+	for (uint32_t i = 0; i < 128; i++)
+		sum += p[logOff + i];
+	sum &= 0xFF;
+	static uint32_t edidPtrLogged;
+	if (edidPtrLogged++ < 32) {
+		const uint8_t *b = p + logOff;
+		diskLogEvent("hdmi: %s(id %x blk=%u) ret=%x off=%d sum=%02x hdr=%02x%02x%02x%02x%02x%02x%02x%02x mfg=%02x%02x%02x%02x tail=%02x%02x%02x%02x",
+			tag, id, hintBlock, static_cast<uint32_t>(ret), off, sum,
+			b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+			b[8], b[9], b[10], b[11], b[124], b[125], b[126], b[127]);
+	}
+	if (off < 0)
+		return;
+	uint32_t blockIdx = 0;
+	if (!isBlock0 && ((p[off] == 0x02 && p[off + 1] == 0x03) || hintBlock == 1 || hintBlock == 128))
+		blockIdx = 1;
+	bool isIorErr = (static_cast<uint32_t>(ret) & 0xFFFF0000U) == 0xE0000000U;
+	bool valid = edidBlockValid(p + off, 128, blockIdx * 128);
+	if (!valid || isIorErr) {
+		if (!vbiosOwner)
+			return;
+		auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL01,override-no-edid"));
+		if (!prop || prop->getLength() < (blockIdx + 1) * 128)
+			return;
+		const auto *src = static_cast<const uint8_t *>(prop->getBytesNoCopy());
+		uint8_t oldLast = p[off + 127];
+		memcpy(p + off, src + blockIdx * 128, 128);
+		if (isIorErr)
+			ret = kIOReturnSuccess;
+		static uint32_t edidFixLogged;
+		if (edidFixLogged++ < 24)
+			diskLogEvent("hdmi: %s(id %x) substituted AAPL01,override-no-edid block %u at edid+%d (old sum=%02x csum=%02x -> new csum=%02x)",
+				tag, id, blockIdx, off, sum, oldLast, p[off + 127]);
+	}
+}
+
 // One line per framebuffer: connector type, whether a display is attached (an IODisplayConnect child), and the
 // current mode's pixel count and clock. Other children: class (name), two levels deep.
 static void describeChildren(IORegistryEntry *entry, int depth, char *buf, size_t size) {
@@ -5027,6 +5091,10 @@ namespace {
 		{"__ZN14AMDFramebuffer14readI2cMessageEjP13ConnectorInfoP12IOI2CRequest", "fb.readI2cMessage", InFramebuffer, true, false, 0, 1},
 		{"__ZN8DDCProxy11transferI2cEthbP12IOI2CRequest", "ddc.transferI2c", InSupport, true, false, 0, 1},
 		{"__ZN8DDCProxy15transferByDDCciEthbP12IOI2CRequest", "ddc.transferByDDCci", InSupport, true, false, 0, 1},
+		{"__ZN8DDCProxy8readEdidEthP4Edid", "ddc.readEdid", InSupport, true, false, 0, 3},
+		{"__ZN8DDCProxy13readEdidBlockEthhP4Edid", "ddc.readEdidBlock", InSupport, true, false, 0, 3},
+		{"__ZN8DDCProxy15readEdidSegmentEthhP4Edidb", "ddc.readEdidSegment", InSupport, true, false, 0, 3},
+		{"__ZN12ATIConnector8readEdidEjhP4Edidh", "conn.readEdid", InSupport, true, false, 0, 3},
 		{"__ZN13ATIController18doConnectionsProbeEv", "ctl.doConnectionsProbe", InSupport, false, false, 0},
 		{"__ZN13ATIController17getConnectedFlagsEv", "ctl.connectedFlags", InSupport, false, false, 0},
 		{"__ZN17AMD9500Controller11turnOnDigonEb", "turnOnDigon", InController, false, false, 0, 1},
@@ -5338,11 +5406,13 @@ namespace {
 		// ENABLE with TIME_LIMIT 255. Apple passes the 0-based line. -crnoddcprep leaves the lines alone.
 		bool isFbI2c = !strcmp(stages[N].name, "fb.doI2CRequest") || !strcmp(stages[N].name, "fb.readI2cMessage");
 		bool isDdcI2c = !strcmp(stages[N].name, "ddc.transferI2c") || !strcmp(stages[N].name, "ddc.transferByDDCci");
+		bool isEdidD = !strcmp(stages[N].name, "i2c.doReadEDID") || !strcmp(stages[N].name, "ddc.readEdid") || !strcmp(stages[N].name, "conn.readEdid");
+		bool isEdidE = !strcmp(stages[N].name, "ddc.readEdidBlock") || !strcmp(stages[N].name, "ddc.readEdidSegment");
 		auto *i2cReq = isFbI2c ? static_cast<IOI2CRequest *>(d) : (isDdcI2c ? static_cast<IOI2CRequest *>(e) : nullptr);
 		uint32_t origI2cReplyBytes = i2cReq ? i2cReq->replyBytes : 0;
 		if (gpuMmio && !strcmp(stages[N].name, "i2c.doReadEDID") && (arg & 0xFF) < 6) {
 			ddcPrepLine(arg & 0xFF, "doReadEDID");
-		} else if (gpuMmio && (isFbI2c || isDdcI2c)) {
+		} else if (gpuMmio && (isFbI2c || isDdcI2c || isEdidD || isEdidE)) {
 			uint32_t lines = __atomic_load_n(&ddcPreppedLines, __ATOMIC_RELAXED);
 			for (uint32_t line = 0; line < 6; line++)
 				if (lines & (1U << line))
@@ -5370,6 +5440,14 @@ namespace {
 					req->sendAddress, req->sendBytes, off, req->replyAddress, req->replyBytes, origI2cReplyBytes);
 				if (isEdid && req->replyBytes >= 128)
 					logEdidBlock(stages[N].name, arg, reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes);
+				else if (req->replyBuffer && req->replyBytes > 0 && req->replyBytes < 128) {
+					const auto *rb = reinterpret_cast<const uint8_t *>(req->replyBuffer);
+					uint32_t n = req->replyBytes;
+					diskLogEvent("hdmi: %s short reply[%u]: %02x %02x %02x %02x %02x %02x %02x %02x",
+						stages[N].name, n,
+						n > 0 ? rb[0] : 0, n > 1 ? rb[1] : 0, n > 2 ? rb[2] : 0, n > 3 ? rb[3] : 0,
+						n > 4 ? rb[4] : 0, n > 5 ? rb[5] : 0, n > 6 ? rb[6] : 0, n > 7 ? rb[7] : 0);
+				}
 			}
 			bool isIorErr = (static_cast<uint32_t>(ret) & 0xFFFF0000U) == 0xE0000000U;
 			if (isEdid && (isIorErr || req->result != 0 ||
@@ -5377,6 +5455,12 @@ namespace {
 				if (tryFallbackEdid(stages[N].name, arg, req, origI2cReplyBytes) && isIorErr)
 					ret = kIOReturnSuccess;
 			}
+		} else if (isEdidD) {
+			uint32_t hintBlock = static_cast<uint32_t>(ac & 0xFFFFU);
+			inspectAndFixEdidPtr(stages[N].name, static_cast<uint32_t>(ab & 0xFFFFU), hintBlock, d, ret);
+		} else if (isEdidE) {
+			uint32_t hintBlock = static_cast<uint32_t>((ad & 0xFFU) ? (ad & 0xFFU) : (ac & 0xFFU));
+			inspectAndFixEdidPtr(stages[N].name, static_cast<uint32_t>(ab & 0xFFFFU), hintBlock, e, ret);
 		}
 		if (!strcmp(stages[N].name, "initializeProjectDependentResources"))
 			controllerReady = true;
@@ -5413,7 +5497,7 @@ namespace {
 
 #define CR_WRAP(n) reinterpret_cast<mach_vm_address_t>(wrapStage<n>)
 	void routeStages(KernelPatcher &patcher, size_t index, mach_vm_address_t slide, size_t size, TraceKext kext) {
-		static_assert(arrsize(stages) == 229, "one wrapper per stage");
+		static_assert(arrsize(stages) == 233, "one wrapper per stage");
 		mach_vm_address_t wrappers[] {
 			CR_WRAP(0), CR_WRAP(1), CR_WRAP(2), CR_WRAP(3), CR_WRAP(4), CR_WRAP(5), CR_WRAP(6), CR_WRAP(7),
 			CR_WRAP(8), CR_WRAP(9), CR_WRAP(10), CR_WRAP(11), CR_WRAP(12), CR_WRAP(13), CR_WRAP(14), CR_WRAP(15),
@@ -5444,7 +5528,7 @@ namespace {
 			CR_WRAP(201), CR_WRAP(202), CR_WRAP(203), CR_WRAP(204), CR_WRAP(205), CR_WRAP(206), CR_WRAP(207), CR_WRAP(208),
 			CR_WRAP(209), CR_WRAP(210), CR_WRAP(211), CR_WRAP(212), CR_WRAP(213), CR_WRAP(214), CR_WRAP(215), CR_WRAP(216),
 			CR_WRAP(217), CR_WRAP(218), CR_WRAP(219), CR_WRAP(220), CR_WRAP(221), CR_WRAP(222), CR_WRAP(223), CR_WRAP(224),
-			CR_WRAP(225), CR_WRAP(226), CR_WRAP(227), CR_WRAP(228),
+			CR_WRAP(225), CR_WRAP(226), CR_WRAP(227), CR_WRAP(228), CR_WRAP(229), CR_WRAP(230), CR_WRAP(231), CR_WRAP(232),
 		};
 		for (size_t i = 0; i < arrsize(stages); i++) {
 			if (stages[i].kext != kext)
