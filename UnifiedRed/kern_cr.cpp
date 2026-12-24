@@ -930,6 +930,7 @@ static mach_vm_address_t orgPanelSetDisplay, orgPanelASetDisplay;
 // parser sets the bit. Add it for the connectors read over DDC (HDMI 0x800, DVI 0x4/0x200, VGA 0x10), not eDP/DP (AUX).
 // -crnoddcfix leaves the sense ids alone.
 static mach_vm_address_t orgParser1GetConnectorInfo;
+static int hdmiConnectorIdx = -1;
 
 static uint32_t wrapParser1GetConnectorInfo(void *that, uint8_t *info, uint8_t &count) {
 	uint32_t ret = FunctionCast(wrapParser1GetConnectorInfo, orgParser1GetConnectorInfo)(that, info, count);
@@ -940,6 +941,8 @@ static uint32_t wrapParser1GetConnectorInfo(void *that, uint8_t *info, uint8_t &
 		uint32_t type;
 		memcpy(&type, c, sizeof(type));
 		uint8_t sense = c[0x13];
+		if (type == 0x800 && hdmiConnectorIdx < 0)
+			hdmiConnectorIdx = i;
 		bool ddc = type == 0x800 || type == 0x4 || type == 0x200 || type == 0x10;
 		if (ddc && sense >= 1 && sense <= 6) {
 			c[0x13] = static_cast<uint8_t>(sense | 0x10);
@@ -3731,68 +3734,67 @@ static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req, ui
 	return true;
 }
 
-static int detectedEdidOff = -1;
+// Exact Sonoma AMDSupport AtiDeviceControl::getEdidFromStream(AGDCStreamGetEDID_t *, size_t) layout (size = 0x90):
+//   +0x00 port (1-based: connector index = port - 1), +0x04 stream, +0x08 block, +0x0C data[128], +0x8C status (0=ok, 1=err).
+// When ATIConnector::readPanelEdid fails (e.g. disconnected eDP on port 1.0), Apple's getEdidFromStream skips
+// Edid::getEdidBlock (leaving data[] untouched) and still returns kIOReturnSuccess (0), causing AGDC's attribute 0x986
+// validator to checksum uninitialized memory 3x ("EDID read failure ... Bad CheckSum").
+struct AgdcStreamGetEdid {
+	uint32_t port;
+	uint32_t stream;
+	uint32_t block;
+	uint8_t data[128];
+	uint32_t status;
+};
+static_assert(sizeof(AgdcStreamGetEdid) == 0x90, "AGDCStreamGetEDID_t size");
 
-static int findEdidHeaderOffset(const uint8_t *p) {
-	static const uint8_t hdr[8] {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
-	static const int offs[] {0, 4, 8, 12, 16};
-	for (int off : offs) {
-		int match = 0;
-		for (int i = 0; i < 8; i++)
-			if (p[off + i] == hdr[i])
-				match++;
-		if (match >= 6)
-			return off;
-	}
-	return -1;
-}
+static mach_vm_address_t orgGetEdidFromStream;
 
-static void inspectAndFixEdidPtr(const char *tag, uint32_t id, uint32_t hintBlock, void *edidPtr, uint64_t &ret) {
-	uintptr_t addr = reinterpret_cast<uintptr_t>(edidPtr);
-	if (!edidPtr || addr < 0xFFFF800000000000ULL)
-		return;
-	auto *p = static_cast<uint8_t *>(edidPtr);
-	int hdrOff = findEdidHeaderOffset(p);
-	bool isBlock0 = (hdrOff >= 0);
-	if (hdrOff >= 0)
-		__atomic_store_n(&detectedEdidOff, hdrOff, __ATOMIC_RELAXED);
-	int off = (hdrOff >= 0) ? hdrOff : __atomic_load_n(&detectedEdidOff, __ATOMIC_RELAXED);
-	int logOff = (off >= 0) ? off : 0;
-	uint32_t sum = 0;
-	for (uint32_t i = 0; i < 128; i++)
-		sum += p[logOff + i];
-	sum &= 0xFF;
-	static uint32_t edidPtrLogged;
-	if (edidPtrLogged++ < 32) {
-		const uint8_t *b = p + logOff;
-		diskLogEvent("hdmi: %s(id %x blk=%u) ret=%x off=%d sum=%02x hdr=%02x%02x%02x%02x%02x%02x%02x%02x mfg=%02x%02x%02x%02x tail=%02x%02x%02x%02x",
-			tag, id, hintBlock, static_cast<uint32_t>(ret), off, sum,
-			b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-			b[8], b[9], b[10], b[11], b[124], b[125], b[126], b[127]);
+static IOReturn wrapGetEdidFromStream(void *that, void *param, size_t size) {
+	auto *s = (param && size == sizeof(AgdcStreamGetEdid)) ? static_cast<AgdcStreamGetEdid *>(param) : nullptr;
+	if (s) {
+		if (gpuMmio) {
+			uint32_t lines = __atomic_load_n(&ddcPreppedLines, __ATOMIC_RELAXED);
+			for (uint32_t line = 0; line < 6; line++)
+				if (lines & (1U << line))
+					ddcPrepLine(line, "agdc.getEdid");
+		}
+		memset(s->data, 0, sizeof(s->data));
+		s->status = 0xDEADBEEFU;
 	}
-	if (off < 0)
-		return;
-	uint32_t blockIdx = 0;
-	if (!isBlock0 && ((p[off] == 0x02 && p[off + 1] == 0x03) || hintBlock == 1 || hintBlock == 128))
-		blockIdx = 1;
-	bool isIorErr = (static_cast<uint32_t>(ret) & 0xFFFF0000U) == 0xE0000000U;
-	bool valid = edidBlockValid(p + off, 128, blockIdx * 128);
-	if (!valid || isIorErr) {
-		if (!vbiosOwner)
-			return;
-		auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL01,override-no-edid"));
-		if (!prop || prop->getLength() < (blockIdx + 1) * 128)
-			return;
-		const auto *src = static_cast<const uint8_t *>(prop->getBytesNoCopy());
-		uint8_t oldLast = p[off + 127];
-		memcpy(p + off, src + blockIdx * 128, 128);
-		if (isIorErr)
-			ret = kIOReturnSuccess;
-		static uint32_t edidFixLogged;
-		if (edidFixLogged++ < 24)
-			diskLogEvent("hdmi: %s(id %x) substituted AAPL01,override-no-edid block %u at edid+%d (old sum=%02x csum=%02x -> new csum=%02x)",
-				tag, id, blockIdx, off, sum, oldLast, p[off + 127]);
+	IOReturn ret = FunctionCast(wrapGetEdidFromStream, orgGetEdidFromStream)(that, param, size);
+	if (!s)
+		return ret;
+	uint32_t port = s->port, stream = s->stream, block = s->block, st = s->status;
+	bool valid = (st == 0) && edidBlockValid(s->data, 128, block * 128);
+	static uint32_t agdcEdidLogged;
+	if (agdcEdidLogged++ < 32) {
+		diskLogEvent("hdmi: agdc.getEdid(port %u.%u blk=%u hdmiPort=%d) ret=%x st=%x valid=%u hdr=%02x%02x%02x%02x%02x%02x%02x%02x csum=%02x",
+			port, stream, block, hdmiConnectorIdx >= 0 ? hdmiConnectorIdx + 1 : -1,
+			static_cast<uint32_t>(ret), st, valid ? 1 : 0,
+			s->data[0], s->data[1], s->data[2], s->data[3], s->data[4], s->data[5], s->data[6], s->data[7],
+			s->data[127]);
 	}
+	bool isHdmiPort = (hdmiConnectorIdx >= 0) && (port == static_cast<uint32_t>(hdmiConnectorIdx + 1));
+	if (isHdmiPort && (ret != kIOReturnSuccess || !valid)) {
+		if (vbiosOwner) {
+			auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL01,override-no-edid"));
+			if (prop && prop->getLength() >= (block + 1) * 128) {
+				const auto *src = static_cast<const uint8_t *>(prop->getBytesNoCopy());
+				memcpy(s->data, src + block * 128, 128);
+				s->status = 0;
+				ret = kIOReturnSuccess;
+				diskLogEvent("hdmi: agdc.getEdid(port %u.%u blk=%u) substituted AAPL01,override-no-edid (csum=%02x)",
+					port, stream, block, s->data[127]);
+			}
+		}
+	} else if (!isHdmiPort && ret == kIOReturnSuccess && st != 0) {
+		s->status = 1;
+		ret = kIOReturnNotFound;
+		diskLogEvent("hdmi: agdc.getEdid(port %u.%u blk=%u) absent/failed (st=%x) -> returning kIOReturnNotFound",
+			port, stream, block, st);
+	}
+	return ret;
 }
 
 // One line per framebuffer: connector type, whether a display is attached (an IODisplayConnect child), and the
@@ -4854,11 +4856,14 @@ void CRDriver::watcherThread(void *arg, wait_result_t) {
 				IOLog("UnifiedRed: trace: %.*s\n", static_cast<int>(chunk), traceSummary + pos);
 				pos += chunk;
 			}
+			bool logTree = checkKernelArgument("-crdisplaydiag");
 			for (char *line = now; *line;) {
 				char *end = strchr(line, '\n');
 				if (end)
 					*end = '\0';
 				IOLog("UnifiedRed:   %s\n", line);
+				if (logTree && line[0])
+					diskLogEvent("tree: %s", line);
 				if (!end)
 					break;
 				line = end + 1;
@@ -5021,12 +5026,12 @@ namespace {
 		{"__ZN22BaffinSharedController19hwInitializeDisplayEv", "hwInitializeDisplay", InController, true, true, 0},
 		{"__ZN17AMD9500Controller29hwInitializeDisplayBoundariesEh", "hwInitializeDisplayBoundaries", InController, false, true, 0},
 		// Display path driven by WindowServer.
-		{"__ZN14AMDFramebuffer4openEv", "fb.open", InFramebuffer, false, true, 0},
-		{"__ZN14AMDFramebuffer16enableControllerEv", "fb.enableController", InFramebuffer, false, true, 0},
-		{"__ZN14AMDFramebuffer14setDisplayModeEii", "fb.setDisplayMode", InFramebuffer, false, true, 0},
+		{"__ZN14AMDFramebuffer4openEv", "fb.open", InFramebuffer, true, true, 0},
+		{"__ZN14AMDFramebuffer16enableControllerEv", "fb.enableController", InFramebuffer, true, true, 0},
+		{"__ZN14AMDFramebuffer14setDisplayModeEii", "fb.setDisplayMode", InFramebuffer, true, true, 0},
 		{"__ZN14AMDFramebuffer15doSetPowerStateEj", "fb.doSetPowerState", InFramebuffer, false, true, 0},
 		{"__ZN14AMDFramebuffer18setPanelPowerStateEj", "fb.setPanelPowerState", InFramebuffer, false, true, 0},
-		{"__ZN14AMDFramebuffer19setOutputPowerStateEj", "fb.setOutputPowerState", InFramebuffer, false, true, 0},
+		{"__ZN14AMDFramebuffer19setOutputPowerStateEj", "fb.setOutputPowerState", InFramebuffer, true, true, 0},
 		{"__ZN14AMDFramebuffer19setSystemPowerStateEj", "fb.setSystemPowerState", InFramebuffer, false, true, 0},
 		// AGPM drives these.
 		{"__ZN14AMDFramebuffer13setPowerLevelEj", "fb.setPowerLevel", InFramebuffer, false, true, 0},
@@ -5083,7 +5088,7 @@ namespace {
 		{"__ZN12ATIConnector19checkDDCConnectionsEjjP4Edidh", "conn.checkDDC", InSupport, true, false, 0, 3},
 		// After the EDID reads (log 1746941326: doReadEDID 0 at boot and on a replug, still no display on fb1): the
 		// framebuffer's connection change and probe, and the controller's connected-connector mask.
-		{"__ZN14AMDFramebuffer17connectionChangedEv", "fb.connectionChanged", InFramebuffer, false, false, 0},
+		{"__ZN14AMDFramebuffer17connectionChangedEv", "fb.connectionChanged", InFramebuffer, true, false, 0},
 		{"__ZN14AMDFramebuffer12requestProbeEj", "fb.requestProbe", InFramebuffer, false, false, 0, 1},
 		{"__ZN14AMDFramebuffer22canDetectNewConnectionEv", "fb.canDetect", InFramebuffer, false, false, 0},
 		{"__ZN14AMDFramebuffer19updateConnectorInfoEv", "fb.updateConnectorInfo", InFramebuffer, false, false, 0},
@@ -5455,12 +5460,6 @@ namespace {
 				if (tryFallbackEdid(stages[N].name, arg, req, origI2cReplyBytes) && isIorErr)
 					ret = kIOReturnSuccess;
 			}
-		} else if (isEdidD) {
-			uint32_t hintBlock = static_cast<uint32_t>(ac & 0xFFFFU);
-			inspectAndFixEdidPtr(stages[N].name, static_cast<uint32_t>(ab & 0xFFFFU), hintBlock, d, ret);
-		} else if (isEdidE) {
-			uint32_t hintBlock = static_cast<uint32_t>((ad & 0xFFU) ? (ad & 0xFFU) : (ac & 0xFFU));
-			inspectAndFixEdidPtr(stages[N].name, static_cast<uint32_t>(ab & 0xFFFFU), hintBlock, e, ret);
 		}
 		if (!strcmp(stages[N].name, "initializeProjectDependentResources"))
 			controllerReady = true;
@@ -10006,6 +10005,15 @@ void CRDriver::patchPolicy(KernelPatcher &patcher, size_t index, mach_vm_address
 			wrapInstallInterrupts, orgInstallInterrupts};
 		if (!routeChecked(patcher, index, request, slide, size)) {
 			SYSLOG("cr", "failed to route installInterruptsOnPciDevice (error %d)", patcher.getError());
+			patcher.clearError();
+		}
+	}
+	{
+		KernelPatcher::RouteRequest request {"__ZN16AtiDeviceControl17getEdidFromStreamEP19AGDCStreamGetEDID_tm",
+			wrapGetEdidFromStream, orgGetEdidFromStream};
+		if (!routeChecked(patcher, index, request, slide, size)) {
+			SYSLOG("cr", "hdmi: failed to route getEdidFromStream (error %d)", patcher.getError());
+			traceNote("noroute:agdc.getEdid(%d) ", patcher.getError());
 			patcher.clearError();
 		}
 	}
