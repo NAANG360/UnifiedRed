@@ -5025,6 +5025,8 @@ namespace {
 		{"__ZN14AMDFramebuffer19updateConnectorInfoEv", "fb.updateConnectorInfo", InFramebuffer, false, false, 0},
 		{"__ZN14AMDFramebuffer12doI2CRequestEjP14IOI2CBusTimingP12IOI2CRequest", "fb.doI2CRequest", InFramebuffer, true, false, 0, 1},
 		{"__ZN14AMDFramebuffer14readI2cMessageEjP13ConnectorInfoP12IOI2CRequest", "fb.readI2cMessage", InFramebuffer, true, false, 0, 1},
+		{"__ZN8DDCProxy11transferI2cEthbP12IOI2CRequest", "ddc.transferI2c", InSupport, true, false, 0, 1},
+		{"__ZN8DDCProxy15transferByDDCciEthbP12IOI2CRequest", "ddc.transferByDDCci", InSupport, true, false, 0, 1},
 		{"__ZN13ATIController18doConnectionsProbeEv", "ctl.doConnectionsProbe", InSupport, false, false, 0},
 		{"__ZN13ATIController17getConnectedFlagsEv", "ctl.connectedFlags", InSupport, false, false, 0},
 		{"__ZN17AMD9500Controller11turnOnDigonEb", "turnOnDigon", InController, false, false, 0, 1},
@@ -5335,10 +5337,12 @@ namespace {
 		// setup_engine): pads to hardware, PRESCALE = (reference / XTAL_REF_DIV) / 100 kHz with THRESHOLD 2, and
 		// ENABLE with TIME_LIMIT 255. Apple passes the 0-based line. -crnoddcprep leaves the lines alone.
 		bool isFbI2c = !strcmp(stages[N].name, "fb.doI2CRequest") || !strcmp(stages[N].name, "fb.readI2cMessage");
-		uint32_t origI2cReplyBytes = (isFbI2c && d) ? static_cast<const IOI2CRequest *>(d)->replyBytes : 0;
+		bool isDdcI2c = !strcmp(stages[N].name, "ddc.transferI2c") || !strcmp(stages[N].name, "ddc.transferByDDCci");
+		auto *i2cReq = isFbI2c ? static_cast<IOI2CRequest *>(d) : (isDdcI2c ? static_cast<IOI2CRequest *>(e) : nullptr);
+		uint32_t origI2cReplyBytes = i2cReq ? i2cReq->replyBytes : 0;
 		if (gpuMmio && !strcmp(stages[N].name, "i2c.doReadEDID") && (arg & 0xFF) < 6) {
 			ddcPrepLine(arg & 0xFF, "doReadEDID");
-		} else if (gpuMmio && isFbI2c) {
+		} else if (gpuMmio && (isFbI2c || isDdcI2c)) {
 			uint32_t lines = __atomic_load_n(&ddcPreppedLines, __ATOMIC_RELAXED);
 			for (uint32_t line = 0; line < 6; line++)
 				if (lines & (1U << line))
@@ -5354,8 +5358,8 @@ namespace {
 		auto ret = FunctionCast(wrapStage<N>, stages[N].org)(a, b, c, d, e, f);
 		if (mmSkip)
 			gcn2MmSlots(a, mmSaved, true);
-		if (isFbI2c && d) {
-			auto *req = static_cast<IOI2CRequest *>(d);
+		if (i2cReq) {
+			auto *req = i2cReq;
 			uint32_t wantBytes = req->replyBytes >= 128 ? req->replyBytes : origI2cReplyBytes;
 			bool isEdid = req->replyBuffer && wantBytes >= 128 && (req->replyAddress & 0xFE) == 0xA0;
 			uint32_t off = (req->sendBuffer && req->sendBytes >= 1) ? reinterpret_cast<const uint8_t *>(req->sendBuffer)[0] : 0;
@@ -5364,12 +5368,13 @@ namespace {
 				diskLogEvent("hdmi: %s(bus %u) ret=%x res=%x send=%x/%u(off=%u) reply=%x/%u(want=%u)",
 					stages[N].name, arg, static_cast<uint32_t>(ret), static_cast<uint32_t>(req->result),
 					req->sendAddress, req->sendBytes, off, req->replyAddress, req->replyBytes, origI2cReplyBytes);
-				if (isEdid && ret == 0 && req->result == 0 && req->replyBytes >= 128)
+				if (isEdid && req->replyBytes >= 128)
 					logEdidBlock(stages[N].name, arg, reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes);
 			}
-			if (isEdid && (ret != 0 || req->result != 0 ||
+			bool isIorErr = (static_cast<uint32_t>(ret) & 0xFFFF0000U) == 0xE0000000U;
+			if (isEdid && (isIorErr || req->result != 0 ||
 				!edidBlockValid(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, off))) {
-				if (tryFallbackEdid(stages[N].name, arg, req, origI2cReplyBytes))
+				if (tryFallbackEdid(stages[N].name, arg, req, origI2cReplyBytes) && isIorErr)
 					ret = kIOReturnSuccess;
 			}
 		}
@@ -5408,7 +5413,7 @@ namespace {
 
 #define CR_WRAP(n) reinterpret_cast<mach_vm_address_t>(wrapStage<n>)
 	void routeStages(KernelPatcher &patcher, size_t index, mach_vm_address_t slide, size_t size, TraceKext kext) {
-		static_assert(arrsize(stages) == 227, "one wrapper per stage");
+		static_assert(arrsize(stages) == 229, "one wrapper per stage");
 		mach_vm_address_t wrappers[] {
 			CR_WRAP(0), CR_WRAP(1), CR_WRAP(2), CR_WRAP(3), CR_WRAP(4), CR_WRAP(5), CR_WRAP(6), CR_WRAP(7),
 			CR_WRAP(8), CR_WRAP(9), CR_WRAP(10), CR_WRAP(11), CR_WRAP(12), CR_WRAP(13), CR_WRAP(14), CR_WRAP(15),
@@ -5439,7 +5444,7 @@ namespace {
 			CR_WRAP(201), CR_WRAP(202), CR_WRAP(203), CR_WRAP(204), CR_WRAP(205), CR_WRAP(206), CR_WRAP(207), CR_WRAP(208),
 			CR_WRAP(209), CR_WRAP(210), CR_WRAP(211), CR_WRAP(212), CR_WRAP(213), CR_WRAP(214), CR_WRAP(215), CR_WRAP(216),
 			CR_WRAP(217), CR_WRAP(218), CR_WRAP(219), CR_WRAP(220), CR_WRAP(221), CR_WRAP(222), CR_WRAP(223), CR_WRAP(224),
-			CR_WRAP(225), CR_WRAP(226),
+			CR_WRAP(225), CR_WRAP(226), CR_WRAP(227), CR_WRAP(228),
 		};
 		for (size_t i = 0; i < arrsize(stages); i++) {
 			if (stages[i].kext != kext)
