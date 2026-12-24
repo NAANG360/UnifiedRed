@@ -1777,10 +1777,15 @@ void CRDriver::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			if (!checkKernelArgument("-crnomacgpu"))
 				patchAgdpBoardId(patcher, i);
 			if (checkKernelArgument("-crnoagdp")) {
-				KernelPatcher::RouteRequest request {"__ZN32AppleGraphicsDeviceControlClient5startEP9IOService",
-					wrapStartFail};
-				if (!routeChecked(patcher, index, request, slide, size)) {
-					SYSLOG("cr", "-crnoagdp: failed to route (error %d)", patcher.getError());
+				const char *sym = "__ZN32AppleGraphicsDeviceControlClient5startEP9IOService";
+				if (patcher.solveSymbol(index, sym, slide, size)) {
+					KernelPatcher::RouteRequest request {sym, wrapStartFail};
+					if (!routeChecked(patcher, index, request, slide, size)) {
+						SYSLOG("cr", "-crnoagdp: failed to route (error %d)", patcher.getError());
+						patcher.clearError();
+					}
+				} else {
+					SYSLOG("cr", "-crnoagdp: %s not in AGDP kext (err %d), skipping", sym, patcher.getError());
 					patcher.clearError();
 				}
 			}
@@ -6781,8 +6786,10 @@ static uint32_t smuSendMessage(uint16_t msg, uint32_t arg) {
 			IODelay(10);
 		return resp;
 	};
-	if (!wait())
+	if (!wait()) {
+		diskLogEvent("smu msg %x arg %x -> BUSY (prev resp 0)", msg, arg);
 		return 0xB0000 | msg;  // still busy with the last message
+	}
 	mmio[Smu8::ARG] = arg;
 	mmio[Smu8::RESP] = 0;
 	mmio[Smu8::MSG] = msg;
@@ -6839,10 +6846,17 @@ static void smuLoadFirmware(void *cail) {
 		smuLoad.result = "CAIL's micro-engine block isn't reserved";
 		return;
 	}
+	uint32_t fbLocNow = mmio[Reg::MC_VM_FB_LOCATION];
+	diskLogEvent("smu pre: fbLoc=%x fbOff=%x hdp=%x sysLo=%x sysHi=%x grbm=%x smuVer=%x loadSt=%x",
+		fbLocNow, mmio[Reg::MC_VM_FB_OFFSET], mmio[Reg::HDP_NONSURFACE_BASE],
+		mmio[Reg::MC_VM_SYSTEM_APERTURE_LOW_ADDR], mmio[Reg::MC_VM_SYSTEM_APERTURE_HIGH_ADDR],
+		mmio[Reg::GRBM_STATUS], smuReadSram(0x1FF80), smuReadSram(UcodeLoadStatus));
 	uint64_t regionFb = smuLoad.blockOffset + smuRegionStart;
-	uint64_t fbBase = static_cast<uint64_t>(mmio[Reg::MC_VM_FB_LOCATION] & 0xFFFF) << 24;
+	uint64_t fbBase = static_cast<uint64_t>(fbLocNow & 0xFFFF) << 24;
 	smuLoad.mc = fbBase + regionFb;
 	smuLoad.phys = (static_cast<uint64_t>(mmio[Reg::MC_VM_FB_OFFSET] & 0x3FFFF) << 22) + regionFb;
+	diskLogEvent("smu buf: blkOff=%llx regStart=%x mc=%llx phys=%llx fbBase=%llx",
+		smuLoad.blockOffset, smuRegionStart, smuLoad.mc, smuLoad.phys, fbBase);
 	// Never write outside the carve-out (an FB offset past its end would be some other system RAM).
 	uint64_t fbSize = ((static_cast<uint64_t>(mmio[Reg::MC_VM_FB_LOCATION] >> 16) + 1) << 24) - fbBase;
 	if (regionFb + RegionSize > fbSize) {
@@ -6995,18 +7009,28 @@ static void smuLoadFirmware(void *cail) {
 	smuLoad.resp[1] = smuSendMessage(DriverDramAddrLo, static_cast<uint32_t>(smuLoad.mc));
 	smuLoad.resp[2] = smuSendMessage(InitJobs, 0);
 	smuStep(2);
-	smuLoad.resp[3] = smuSendMessage(ExecuteJob, aramJob);
-	smuStep(3);
-	smuLoad.resp[4] = smuSendMessage(ExecuteJob, powerProfilingJob);
-	smuStep(4);
+	// Run bootupJob (actual SDMA0/CE/PFP/ME/MEC/RLC ucode load) FIRST so aramJob (RLC_SRM_ARAM save)
+	// cannot wedge the SMU8 mailbox before microcode is loaded. aramJob is only needed for GFX PG save/restore
+	// and is skipped unless -crsmuaram is passed.
 	smuLoad.resp[5] = smuSendMessage(ExecuteJob, bootupJob);
 	uint32_t status = 0;
 	const uint32_t loadMask = smuCarrizo ? CarrizoLoadMask : StoneyLoadMask;
-	for (uint32_t i = 0; i < 100000; i++) {  // 1 s
+	if (smuLoad.resp[5] == 1) {
+		for (uint32_t i = 0; i < 100000; i++) {  // 1 s
+			status = smuReadSram(UcodeLoadStatus);
+			if ((status & loadMask) == loadMask)
+				break;
+			IODelay(10);
+		}
+	} else {
 		status = smuReadSram(UcodeLoadStatus);
-		if ((status & loadMask) == loadMask)
-			break;
-		IODelay(10);
+	}
+	smuStep(3);
+	if ((status & loadMask) == loadMask) {
+		smuLoad.resp[4] = smuSendMessage(ExecuteJob, powerProfilingJob);
+		smuStep(4);
+		if (checkKernelArgument("-crsmuaram"))
+			smuLoad.resp[3] = smuSendMessage(ExecuteJob, aramJob);
 	}
 	smuLoad.after = status;
 	smuLoad.ms = static_cast<uint32_t>(uptimeMs() - start);
@@ -7031,6 +7055,9 @@ static void smuLoadFirmware(void *cail) {
 	smuLoad.result = (status & loadMask) == loadMask ? "loaded" : "timed out";
 	smuFreshLoad = true;
 	traceNote("smuload=%x->%x ", smuLoad.before, smuLoad.after);
+	diskLogEvent("smu load: %s resp=%x/%x/%x/%x/%x/%x status=%x->%x (%u ms)",
+		smuLoad.result, smuLoad.resp[0], smuLoad.resp[1], smuLoad.resp[2],
+		smuLoad.resp[3], smuLoad.resp[4], smuLoad.resp[5], smuLoad.before, smuLoad.after, smuLoad.ms);
 }
 
 // Apple's hang recovery (AMDVIPM4Engine reset, then pm4.initializeMicroEngine again) soft-resets the CP, which wipes
@@ -8487,6 +8514,10 @@ static const char *sclkDpmState() {
 static uint64_t wrapStoneyLoadRlcUcode(void *cail) {
 	uint32_t lossesBefore = smuPowerLosses;
 	smuLoadFirmware(cail);
+	if (smuLoad.result && !smuLoadOk()) {
+		diskLogEvent("smu: skipping orgStoneyLoadRlcUcode (smuLoad=%s) to prevent infinite hang", smuLoad.result);
+		return 1;
+	}
 	auto ret = FunctionCast(wrapStoneyLoadRlcUcode, orgStoneyLoadRlcUcode)(cail);
 	if (smuLoad.result)
 		smuStep(7);  // CAIL has started the RLC, now with real microcode
@@ -9069,8 +9100,11 @@ void CRDriver::patchAgdpBoardId(KernelPatcher &patcher, size_t kext) {
 	patcher.applyLookupPatch(&patch);
 	if (patcher.getError() == KernelPatcher::Error::NoError) {
 		SYSLOG("cr", "macgpu: AGDP board-id lookup neutralised");
+		diskLogEvent("macgpu: AGDP board-id lookup neutralised");
 	} else {
-		SYSLOG("cr", "macgpu: AGDP board-id patch failed (error %d)", patcher.getError());
+		int err = static_cast<int>(patcher.getError());
+		SYSLOG("cr", "macgpu: AGDP board-id patch failed (error %d)", err);
+		diskLogEvent("macgpu: AGDP board-id patch failed (err %d)", err);
 		patcher.clearError();
 	}
 }
