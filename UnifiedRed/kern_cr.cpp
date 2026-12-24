@@ -3675,6 +3675,22 @@ static void ddcPrepLine(uint32_t line, const char *caller) {
 			line + 1, caller, ddcKhz, mask, gpuMmio[maskReg], speed, gpuMmio[speedReg], setup, gpuMmio[setupReg], tb);
 }
 
+static bool edidBlockValid(const uint8_t *buf, uint32_t len, uint32_t offset) {
+	if (!buf || len < 128)
+		return false;
+	uint32_t sum = 0;
+	for (uint32_t i = 0; i < 128; i++)
+		sum += buf[i];
+	if ((sum & 0xFF) != 0)
+		return false;
+	if (offset == 0) {
+		static const uint8_t hdr[8] {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+		if (memcmp(buf, hdr, 8) != 0)
+			return false;
+	}
+	return true;
+}
+
 static void logEdidBlock(const char *tag, uint32_t id, const uint8_t *buf, uint32_t len) {
 	if (!buf || len < 128)
 		return;
@@ -3686,6 +3702,32 @@ static void logEdidBlock(const char *tag, uint32_t id, const uint8_t *buf, uint3
 		buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
 		buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
 		buf[126], buf[127], sum & 0xFF, (sum & 0xFF) == 0 ? "ok" : "BAD");
+}
+
+static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req) {
+	if (!vbiosOwner || !req || !req->replyBuffer || req->replyBytes < 128)
+		return false;
+	auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL01,override-no-edid"));
+	if (!prop || prop->getLength() < 128)
+		return false;
+	const auto *src = static_cast<const uint8_t *>(prop->getBytesNoCopy());
+	uint32_t srcLen = prop->getLength();
+	uint32_t off = 0;
+	if (req->sendBuffer && req->sendBytes >= 1)
+		off = reinterpret_cast<const uint8_t *>(req->sendBuffer)[0];
+	if (off >= srcLen || srcLen - off < 128)
+		return false;
+	uint32_t copyLen = req->replyBytes;
+	if (copyLen > srcLen - off)
+		copyLen = srcLen - off;
+	memcpy(reinterpret_cast<void *>(req->replyBuffer), src + off, copyLen);
+	req->replyBytes = copyLen;
+	req->result = kIOReturnSuccess;
+	static uint32_t fallbackLogged;
+	if (fallbackLogged++ < 16)
+		diskLogEvent("hdmi: %s(bus %u) substituted AAPL01,override-no-edid (off=%u len=%u/%u)",
+			tag, bus, off, copyLen, srcLen);
+	return true;
 }
 
 // One line per framebuffer: connector type, whether a display is attached (an IODisplayConnect child), and the
@@ -4980,7 +5022,8 @@ namespace {
 		{"__ZN14AMDFramebuffer12requestProbeEj", "fb.requestProbe", InFramebuffer, false, false, 0, 1},
 		{"__ZN14AMDFramebuffer22canDetectNewConnectionEv", "fb.canDetect", InFramebuffer, false, false, 0},
 		{"__ZN14AMDFramebuffer19updateConnectorInfoEv", "fb.updateConnectorInfo", InFramebuffer, false, false, 0},
-		{"__ZN14AMDFramebuffer12doI2CRequestEjP12IOI2CRequest", "fb.doI2CRequest", InFramebuffer, true, false, 0, 1},
+		{"__ZN14AMDFramebuffer12doI2CRequestEiP12IOI2CRequest", "fb.doI2CRequest", InFramebuffer, true, false, 0, 1},
+		{"__ZN14ATIFramebuffer12doI2CRequestEiP12IOI2CRequest", "ati.doI2CRequest", InSupport, true, false, 0, 1},
 		{"__ZN13ATIController18doConnectionsProbeEv", "ctl.doConnectionsProbe", InSupport, false, false, 0},
 		{"__ZN13ATIController17getConnectedFlagsEv", "ctl.connectedFlags", InSupport, false, false, 0},
 		{"__ZN17AMD9500Controller11turnOnDigonEb", "turnOnDigon", InController, false, false, 0, 1},
@@ -5292,11 +5335,11 @@ namespace {
 		// ENABLE with TIME_LIMIT 255. Apple passes the 0-based line. -crnoddcprep leaves the lines alone.
 		if (gpuMmio && !strcmp(stages[N].name, "i2c.doReadEDID") && (arg & 0xFF) < 6) {
 			ddcPrepLine(arg & 0xFF, "doReadEDID");
-		} else if (gpuMmio && !strcmp(stages[N].name, "fb.doI2CRequest")) {
+		} else if (gpuMmio && (!strcmp(stages[N].name, "fb.doI2CRequest") || !strcmp(stages[N].name, "ati.doI2CRequest"))) {
 			uint32_t lines = __atomic_load_n(&ddcPreppedLines, __ATOMIC_RELAXED);
 			for (uint32_t line = 0; line < 6; line++)
 				if (lines & (1U << line))
-					ddcPrepLine(line, "fb.doI2CRequest");
+					ddcPrepLine(line, stages[N].name);
 		}
 		// GCN 2: the multimedia engines (UVD, VCE, SAMU) stay out of the accelerator's memory set-up, as they stay out
 		// of its power-up (wrapPowerUpHWEngines): 629d407's boot froze inside AMDHardware::allocateMemoryResources, whose
@@ -5308,20 +5351,22 @@ namespace {
 		auto ret = FunctionCast(wrapStage<N>, stages[N].org)(a, b, c, d, e, f);
 		if (mmSkip)
 			gcn2MmSlots(a, mmSaved, true);
-		if (!strcmp(stages[N].name, "i2c.doReadEDID") && ret == 0 && d) {
-			static uint32_t edidDumpCount;
-			if (edidDumpCount++ < 12)
-				logEdidBlock("doReadEDID", arg & 0xFF, static_cast<const uint8_t *>(d), 128);
-		} else if (!strcmp(stages[N].name, "fb.doI2CRequest") && c) {
-			auto *req = static_cast<const IOI2CRequest *>(c);
+		if ((!strcmp(stages[N].name, "fb.doI2CRequest") || !strcmp(stages[N].name, "ati.doI2CRequest")) && c) {
+			auto *req = static_cast<IOI2CRequest *>(c);
+			bool isEdid = req->replyBuffer && req->replyBytes >= 128 && (req->replyAddress & 0xFE) == 0xA0;
+			uint32_t off = (req->sendBuffer && req->sendBytes >= 1) ? reinterpret_cast<const uint8_t *>(req->sendBuffer)[0] : 0;
 			static uint32_t i2cReqLogged;
-			if (i2cReqLogged++ < 16) {
-				diskLogEvent("hdmi: fb.doI2CRequest(bus %u) ret=%x res=%x send=%x/%u reply=%x/%u",
-					arg, static_cast<uint32_t>(ret), static_cast<uint32_t>(req->result),
-					req->sendAddress, req->sendBytes, req->replyAddress, req->replyBytes);
-				if (ret == 0 && req->result == 0 && req->replyBuffer && req->replyBytes >= 128 &&
-					(req->replyAddress & 0xFE) == 0xA0)
-					logEdidBlock("fb.doI2CRequest", arg, reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes);
+			if (i2cReqLogged++ < 24) {
+				diskLogEvent("hdmi: %s(bus %u) ret=%x res=%x send=%x/%u(off=%u) reply=%x/%u",
+					stages[N].name, arg, static_cast<uint32_t>(ret), static_cast<uint32_t>(req->result),
+					req->sendAddress, req->sendBytes, off, req->replyAddress, req->replyBytes);
+				if (isEdid && ret == 0 && req->result == 0)
+					logEdidBlock(stages[N].name, arg, reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes);
+			}
+			if (isEdid && (ret != 0 || req->result != 0 ||
+				!edidBlockValid(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, off))) {
+				if (tryFallbackEdid(stages[N].name, arg, req))
+					ret = kIOReturnSuccess;
 			}
 		}
 		if (!strcmp(stages[N].name, "initializeProjectDependentResources"))
@@ -5359,7 +5404,7 @@ namespace {
 
 #define CR_WRAP(n) reinterpret_cast<mach_vm_address_t>(wrapStage<n>)
 	void routeStages(KernelPatcher &patcher, size_t index, mach_vm_address_t slide, size_t size, TraceKext kext) {
-		static_assert(arrsize(stages) == 226, "one wrapper per stage");
+		static_assert(arrsize(stages) == 227, "one wrapper per stage");
 		mach_vm_address_t wrappers[] {
 			CR_WRAP(0), CR_WRAP(1), CR_WRAP(2), CR_WRAP(3), CR_WRAP(4), CR_WRAP(5), CR_WRAP(6), CR_WRAP(7),
 			CR_WRAP(8), CR_WRAP(9), CR_WRAP(10), CR_WRAP(11), CR_WRAP(12), CR_WRAP(13), CR_WRAP(14), CR_WRAP(15),
@@ -5390,7 +5435,7 @@ namespace {
 			CR_WRAP(201), CR_WRAP(202), CR_WRAP(203), CR_WRAP(204), CR_WRAP(205), CR_WRAP(206), CR_WRAP(207), CR_WRAP(208),
 			CR_WRAP(209), CR_WRAP(210), CR_WRAP(211), CR_WRAP(212), CR_WRAP(213), CR_WRAP(214), CR_WRAP(215), CR_WRAP(216),
 			CR_WRAP(217), CR_WRAP(218), CR_WRAP(219), CR_WRAP(220), CR_WRAP(221), CR_WRAP(222), CR_WRAP(223), CR_WRAP(224),
-			CR_WRAP(225),
+			CR_WRAP(225), CR_WRAP(226),
 		};
 		for (size_t i = 0; i < arrsize(stages); i++) {
 			if (stages[i].kext != kext)
