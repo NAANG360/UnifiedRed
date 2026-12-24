@@ -6907,7 +6907,7 @@ static void smuLoadFirmware(void *cail) {
 	}
 
 	uint64_t bar0Phys = 0, bar0Size = 0;
-	if (auto *gpu = iGPU)
+	if (auto *gpu = OSDynamicCast(IOPCIDevice, vbiosOwner))
 		if (auto *range = gpu->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
 			bar0Phys = range->getPhysicalAddress();
 			bar0Size = range->getLength();
