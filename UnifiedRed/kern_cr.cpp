@@ -9798,7 +9798,22 @@ static void moveIhRing(void *manager) {
 		ihMoveResult = "ring size doesn't fit";
 		return;
 	}
-	auto *desc = IOMemoryDescriptor::withPhysicalAddress(ringPhys, size + 0x1000, kIODirectionInOut);
+	uint64_t mapPhys = ringPhys;
+	bool viaBar0 = false;
+	if (!gcn2Gpu && gpuMmio && !checkKernelArgument("-crnoihbar0")) {
+		uint64_t fbBase = static_cast<uint64_t>(gpuMmio[Reg::MC_VM_FB_LOCATION] & 0xFFFF) << 24;
+		uint64_t ringFb = ringMc - fbBase;
+		if (auto *gpu = OSDynamicCast(IOPCIDevice, vbiosOwner))
+			if (auto *range = gpu->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
+				uint64_t bar0 = range->getPhysicalAddress();
+				uint64_t bar0Size = range->getLength();
+				if (bar0 && ringFb + size + 0x1000 <= bar0Size) {
+					mapPhys = bar0 + ringFb;
+					viaBar0 = true;
+				}
+			}
+	}
+	auto *desc = IOMemoryDescriptor::withPhysicalAddress(mapPhys, size + 0x1000, kIODirectionInOut);
 	ihRingMap = desc ? desc->map(kIOMapInhibitCache) : nullptr;
 	OSSafeReleaseNULL(desc);
 	if (!ihRingMap) {
@@ -9808,8 +9823,12 @@ static void moveIhRing(void *manager) {
 	ihMovedGpu = ringMc;
 	ihRingSize = size;
 	reapplyIhRing(manager);
+	if (viaBar0 && gpuMmio)
+		gpuMmio[0x1520] = 0;  // HDP_MEM_COHERENCY_FLUSH_CNTL
 	ihMoveResult = "moved";
-	traceNote("ihring=%llx ", ihMovedGpu);
+	traceNote("ihring=%llx(%s) ", ihMovedGpu, viaBar0 ? "bar0" : "phys");
+	diskLogEvent("ih ring mapped via %s: mapPhys=%llx ringMc=%llx size=%x",
+		viaBar0 ? "bar0" : "phys", mapPhys, ringMc, size);
 }
 
 void CRDriver::wrapIhSetHardwareEnabled(void *that, bool enable) {
