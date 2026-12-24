@@ -4691,8 +4691,52 @@ void CRDriver::watcherThread(void *arg, wait_result_t) {
 			static bool stormLogged;
 			if (ihStormBroken && !stormLogged) {
 				stormLogged = true;
+				auto &s = ihSnapshot;
 				diskLogEvent("IH storm breaker tripped at %llu ms after %u calls (false alarms before: %u): interrupts off",
-					ihSnapshot.ms, ihSnapshot.calls, ihStormFalseAlarms);
+					s.ms, s.calls, ihStormFalseAlarms);
+				diskLogEvent("ihstorm snap: RB_CNTL=%x BASE=%x RPTR=%x WPTR=%x WPTR_ADDR=%x:%x CNTL=%x STATUS=%x",
+					s.rbCntl, s.rbBase, s.rptr, s.wptr, s.wptrAddrHi, s.wptrAddrLo, s.cntl, s.status);
+				diskLogEvent("ihstorm ring: wb=%x@%llx cpu=%llx gpu=%llx sz=%x %s rptrW=%u last=%x bif=%x/%x",
+					s.wbValue, s.wbAddress, s.ringCpu, s.ringGpu, s.size, s.vram ? "vram" : "sysmem",
+					ihReadPointerWrites, ihLastReadPointer,
+					gpuMmio ? gpuMmio[0x151A] : 0, gpuMmio ? gpuMmio[0x151B] : 0);
+				if (s.ringCpu) {
+					auto *e = reinterpret_cast<volatile uint32_t *>(s.ringCpu);
+					diskLogEvent("ihstorm entries[0..3]: %x/%x/%x | %x/%x/%x | %x/%x/%x | %x/%x/%x",
+						e[0], e[1], e[2], e[4], e[5], e[6], e[8], e[9], e[10], e[12], e[13], e[14]);
+				}
+				if (gpuMmio && s.ringGpu) {
+					uint64_t fbBase = static_cast<uint64_t>(gpuMmio[Reg::MC_VM_FB_LOCATION] & 0xFFFF) << 24;
+					uint64_t wbMc = (static_cast<uint64_t>(s.wptrAddrHi & 0xFF) << 32) | (s.wptrAddrLo & ~3U);
+					uint64_t ringFb = s.ringGpu - fbBase, wbFb = wbMc - fbBase;
+					uint64_t bar0 = 0, bar0Size = 0;
+					if (auto *gpu = OSDynamicCast(IOPCIDevice, vbiosOwner))
+						if (auto *range = gpu->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
+							bar0 = range->getPhysicalAddress();
+							bar0Size = range->getLength();
+						}
+					uint32_t b0[4] {}, bWb = 0xDEAD;
+					if (bar0 && ringFb + 16 <= bar0Size) {
+						if (auto *d = IOMemoryDescriptor::withPhysicalAddress(bar0 + ringFb, 16, kIODirectionIn)) {
+							if (auto *mp = d->map(kIOMapInhibitCache)) {
+								memcpy(b0, reinterpret_cast<const void *>(mp->getVirtualAddress()), 16);
+								mp->release();
+							}
+							d->release();
+						}
+					}
+					if (bar0 && wbFb + 4 <= bar0Size) {
+						if (auto *d = IOMemoryDescriptor::withPhysicalAddress(bar0 + wbFb, 4, kIODirectionIn)) {
+							if (auto *mp = d->map(kIOMapInhibitCache)) {
+								memcpy(&bWb, reinterpret_cast<const void *>(mp->getVirtualAddress()), 4);
+								mp->release();
+							}
+							d->release();
+						}
+					}
+					diskLogEvent("ihstorm bar0: ringFb=%llx wbFb=%llx wb=%x e0=%x/%x/%x",
+						ringFb, wbFb, bWb, b0[0], b0[1], b0[2]);
+				}
 			}
 		}
 		censusLog();
