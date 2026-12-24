@@ -16,11 +16,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux cross-compile dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang llvm make cmake ninja-build autoconf automake libtool libblocksruntime-dev python3 zip unzip curl git
-
       - name: Cache Apple ld64 (cctools-port) + libdispatch
         id: cache-ld64
         uses: actions/cache@v4
@@ -29,6 +24,41 @@ jobs:
             /opt/dispatch
             /opt/cctools
           key: ${{ runner.os }}-cctools-ld64-904de2a7-dispatch-ce1b4d35
+
+      - name: Cache Lilu and MacKernelSDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            Lilu.kext
+            MacKernelSDK
+          key: ${{ runner.os }}-lilu-macksdk-${{ hashFiles('scripts/bootstrap.sh') }}
+
+      - name: Install toolchain build dependencies (cache miss only)
+        if: steps.cache-ld64.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm make cmake ninja-build autoconf automake libtool libblocksruntime-dev python3 zip unzip curl git
+
+      - name: Ensure runtime cross-compile tools (cache hit)
+        if: steps.cache-ld64.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          MISSING=()
+          for cmd in clang clang++ llvm-objdump llvm-nm make python3 zip unzip curl git; do
+            command -v "$cmd" >/dev/null 2>&1 || MISSING+=("$cmd")
+          done
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "Installing missing tools: ${MISSING[*]}"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang llvm make python3 zip unzip curl git
+          fi
+          if ! LD_LIBRARY_PATH=/opt/dispatch/lib /opt/cctools/bin/x86_64-apple-darwin-ld -v >/dev/null 2>&1; then
+            echo "Installing libblocksruntime0 for cached ld64"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libblocksruntime0
+          fi
+          LD_LIBRARY_PATH=/opt/dispatch/lib /opt/cctools/bin/x86_64-apple-darwin-ld -v 2>&1 | head -1
 
       - name: Build Apple ld64 (cctools-port) for Mach-O -kext linking
         if: steps.cache-ld64.outputs.cache-hit != 'true'
@@ -60,6 +90,7 @@ jobs:
           LD_LIBRARY_PATH=/opt/dispatch/lib /opt/cctools/bin/x86_64-apple-darwin-ld -v 2>&1 | head -1
 
       - name: Fetch Lilu and MacKernelSDK
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
         run: bash ./scripts/bootstrap.sh
 
       - name: Build Release
