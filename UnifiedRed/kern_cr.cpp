@@ -6815,6 +6815,9 @@ static void smuStep(uint32_t step) {
 		IOSleep(1000);
 }
 
+static uint32_t fbRelocOld, fbRelocNew, fbRelocReadback, fbRelocHdp;
+static uint64_t fbRelocBase;
+static bool smuUsedBiosFb;
 static void smuResetAfterPowerLoss();
 static uint32_t smuLoadCalls, smuPowerLosses;
 
@@ -6876,8 +6879,50 @@ static void smuLoadFirmware(void *cail) {
 			return;
 		}
 	}
-	auto *desc = IOMemoryDescriptor::withPhysicalAddress(smuLoad.phys, RegionSize, kIODirectionInOut);
+	uint32_t savedFbLoc = mmio[Reg::MC_VM_FB_LOCATION];
+	uint32_t savedHdp = mmio[Reg::HDP_NONSURFACE_BASE];
+	bool useBiosFb = fbRelocOld && fbRelocBase && savedFbLoc != fbRelocOld && !checkKernelArgument("-crsmunobiosfb");
+	uint64_t smuMc = useBiosFb ? (fbRelocBase + regionFb) : smuLoad.mc;
+	struct FbLocGuard {
+		volatile uint32_t *m;
+		uint32_t fbLoc, hdp;
+		bool active;
+		void restore() {
+			if (active) {
+				m[Reg::MC_VM_FB_LOCATION] = fbLoc;
+				m[Reg::HDP_NONSURFACE_BASE] = hdp;
+				(void)m[Reg::MC_VM_FB_LOCATION];
+				active = false;
+			}
+		}
+		~FbLocGuard() { restore(); }
+	} fbGuard {mmio, savedFbLoc, savedHdp, false};
+	if (useBiosFb) {
+		mmio[Reg::MC_VM_FB_LOCATION] = fbRelocOld;
+		mmio[Reg::HDP_NONSURFACE_BASE] = fbRelocHdp;
+		(void)mmio[Reg::MC_VM_FB_LOCATION];
+		fbGuard.active = true;
+		diskLogEvent("smu biosfb: temp fbLoc %x->%x hdp %x->%x smuMc=%llx",
+			savedFbLoc, mmio[Reg::MC_VM_FB_LOCATION], savedHdp, mmio[Reg::HDP_NONSURFACE_BASE], smuMc);
+	}
+
+	uint64_t bar0Phys = 0, bar0Size = 0;
+	if (auto *gpu = iGPU)
+		if (auto *range = gpu->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
+			bar0Phys = range->getPhysicalAddress();
+			bar0Size = range->getLength();
+		}
+	bool useBar0 = bar0Phys && (regionFb + RegionSize <= bar0Size) && !checkKernelArgument("-crsmunobar0");
+	uint64_t mapPhys = useBar0 ? (bar0Phys + regionFb) : smuLoad.phys;
+	auto *desc = IOMemoryDescriptor::withPhysicalAddress(mapPhys, RegionSize, kIODirectionInOut);
 	auto *map = desc ? desc->map(kIOMapInhibitCache) : nullptr;
+	if (!map && useBar0) {
+		OSSafeReleaseNULL(desc);
+		useBar0 = false;
+		mapPhys = smuLoad.phys;
+		desc = IOMemoryDescriptor::withPhysicalAddress(mapPhys, RegionSize, kIODirectionInOut);
+		map = desc ? desc->map(kIOMapInhibitCache) : nullptr;
+	}
 	if (!map) {
 		OSSafeReleaseNULL(desc);
 		smuLoad.result = "can't map the region";
@@ -6941,7 +6986,7 @@ static void smuLoadFirmware(void *cail) {
 	memset(jobList, 0xFF, JobListEntries);  // IGNORE_JOB
 	uint16_t used = 0;
 	auto task = [&](uint8_t type, uint8_t arg, uint32_t at, uint32_t size, bool last) {
-		uint64_t mc = smuLoad.mc + at;
+		uint64_t mc = smuMc + at;
 		auto &t = tasks[used++];
 		t = {type, arg, last ? EndOfTaskList : used, static_cast<uint32_t>(mc >> 32), static_cast<uint32_t>(mc), size};
 	};
@@ -6997,7 +7042,26 @@ static void smuLoadFirmware(void *cail) {
 		load(MEC_JT2, Mec, true);
 	smuLoad.tasks = used;
 	__sync_synchronize();
-	(void)*reinterpret_cast<volatile uint32_t *>(region + TocOffset);
+	auto *tocW = reinterpret_cast<volatile uint32_t *>(region + TocOffset);
+	uint32_t v0 = tocW[0], v1 = tocW[8], v2 = tocW[9], v3 = tocW[10];
+	// Flush HDP write-combining / coherency buffer (mmHDP_MEM_COHERENCY_FLUSH_CNTL = 0x1520).
+	mmio[0x1520] = 0;
+	uint32_t hdpFlushRd = mmio[0x1520];
+	// Cross-check other view (phys if wrote via BAR0, or BAR0 if wrote via phys).
+	uint32_t o0 = 0xDEAD, o1 = 0xDEAD, o2 = 0xDEAD, o3 = 0xDEAD;
+	uint64_t otherPhys = useBar0 ? smuLoad.phys : (bar0Phys && regionFb + RegionSize <= bar0Size ? bar0Phys + regionFb : 0);
+	if (otherPhys) {
+		if (auto *od = IOMemoryDescriptor::withPhysicalAddress(otherPhys, 0x100, kIODirectionIn)) {
+			if (auto *om = od->map(kIOMapInhibitCache)) {
+				auto *ow = reinterpret_cast<volatile uint32_t *>(om->getVirtualAddress());
+				o0 = ow[0]; o1 = ow[8]; o2 = ow[9]; o3 = ow[10];
+				om->release();
+			}
+			od->release();
+		}
+	}
+	diskLogEvent("smu verify: via=%s map=%llx hdpFlush=%x toc=%x/%x/%x/%x other=%x/%x/%x/%x",
+		useBar0 ? "bar0" : "phys", mapPhys, hdpFlushRd, v0, v1, v2, v3, o0, o1, o2, o3);
 
 	// smu8_request_smu_load_fw.
 	uint64_t start = uptimeMs();
@@ -7005,8 +7069,8 @@ static void smuLoadFirmware(void *cail) {
 	smuStep(1);
 	mmio[MP0PUB_IND_INDEX] = SramBase + UcodeLoadStatus;
 	mmio[MP0PUB_IND_DATA] = 0;
-	smuLoad.resp[0] = smuSendMessage(DriverDramAddrHi, static_cast<uint32_t>(smuLoad.mc >> 32));
-	smuLoad.resp[1] = smuSendMessage(DriverDramAddrLo, static_cast<uint32_t>(smuLoad.mc));
+	smuLoad.resp[0] = smuSendMessage(DriverDramAddrHi, static_cast<uint32_t>(smuMc >> 32));
+	smuLoad.resp[1] = smuSendMessage(DriverDramAddrLo, static_cast<uint32_t>(smuMc));
 	smuLoad.resp[2] = smuSendMessage(InitJobs, 0);
 	smuStep(2);
 	// Run bootupJob (actual SDMA0/CE/PFP/ME/MEC/RLC ucode load) FIRST so aramJob (RLC_SRM_ARAM save)
@@ -7034,6 +7098,8 @@ static void smuLoadFirmware(void *cail) {
 	}
 	smuLoad.after = status;
 	smuLoad.ms = static_cast<uint32_t>(uptimeMs() - start);
+	smuUsedBiosFb = useBiosFb;
+	fbGuard.restore();
 	smuStep(5);
 
 	// smu8_load_mec_firmware: halt both MEC pipes, then CP_CPC_IC_BASE_CNTL (VMID 0, ATC 0, CACHE_POLICY 0, MTYPE 1)
@@ -8401,7 +8467,7 @@ static struct {
 
 static void smuReadClockTable() {
 	using namespace Smu8;
-	if (smuClk.done || !smuLoadOk() || smuClkTableJob == 0xFFFF || checkKernelArgument("-crnoclkread"))
+	if (smuClk.done || !smuLoadOk() || smuClkTableJob == 0xFFFF || smuUsedBiosFb || checkKernelArgument("-crnoclkread"))
 		return;
 	smuClk.done = true;
 	uint64_t mc = smuLoad.mc + smuClkTableAt, phys = smuLoad.phys + smuClkTableAt;
@@ -11230,8 +11296,7 @@ void CRDriver::probeMMIO() {
 // is. The CPU's BAR0 window (HDP_NONSURFACE_BASE) and any live scanout surface move with it; AMD9500Controller reads
 // the FB base back from the register (AtiAsicInfo::refreshFbLocation). Only with acceleration; -crnofbreloc disables
 // it.
-static uint32_t fbRelocOld, fbRelocNew, fbRelocReadback, fbRelocHdp;
-static uint64_t fbRelocBase;
+// fbRelocOld/New/Readback/Hdp/Base declared above smuLoadFirmware
 
 void CRDriver::relocateFb() {
 	if (!gpuMmio || checkKernelArgument("-crnoaccel") || checkKernelArgument("-crnofbreloc"))
