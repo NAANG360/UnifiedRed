@@ -3713,8 +3713,8 @@ static void logEdidBlock(const char *tag, uint32_t id, const uint8_t *buf, uint3
 }
 
 static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req, uint32_t origReplyBytes) {
-	uint32_t wantBytes = req && req->replyBytes >= 128 ? req->replyBytes : origReplyBytes;
-	if (!vbiosOwner || !req || !req->replyBuffer || wantBytes < 128)
+	uint32_t wantBytes = (req && req->replyBytes > 0) ? req->replyBytes : origReplyBytes;
+	if (!vbiosOwner || !req || !req->replyBuffer || wantBytes == 0 || wantBytes > 256)
 		return false;
 	auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL01,override-no-edid"));
 	if (!prop || prop->getLength() < 128)
@@ -3724,7 +3724,7 @@ static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req, ui
 	uint32_t off = 0;
 	if (req->sendBuffer && req->sendBytes >= 1)
 		off = reinterpret_cast<const uint8_t *>(req->sendBuffer)[0];
-	if (off >= srcLen || srcLen - off < 128)
+	if (off >= srcLen || (wantBytes >= 128 && srcLen - off < 128))
 		return false;
 	uint32_t copyLen = wantBytes;
 	if (copyLen > srcLen - off)
@@ -3814,7 +3814,7 @@ static void describeChildren(IORegistryEntry *entry, int depth, char *buf, size_
 		if (len + 1 >= size)
 			break;
 		const char *cls = child->getMetaClass()->getClassName();
-		if (!strcmp(cls, "AppleMCCSControlModule"))
+		if (!strcmp(cls, "AppleMCCSControlModule") || strstr(cls, "AMDAccelSurface"))
 			continue;
 		if (!strcmp(cls, "AtiFbStub")) {
 			IORegistryEntry *framebuffer = nullptr;
@@ -5484,8 +5484,8 @@ namespace {
 			gcn2MmSlots(a, mmSaved, true);
 		if (i2cReq) {
 			auto *req = i2cReq;
-			uint32_t wantBytes = req->replyBytes >= 128 ? req->replyBytes : origI2cReplyBytes;
-			bool isEdid = req->replyBuffer && wantBytes >= 128 && (req->replyAddress & 0xFE) == 0xA0;
+			uint32_t wantBytes = req->replyBytes > 0 ? req->replyBytes : origI2cReplyBytes;
+			bool isEdid = req->replyBuffer && wantBytes >= 1 && wantBytes <= 256 && (req->replyAddress & 0xFE) == 0xA0;
 			uint32_t off = (req->sendBuffer && req->sendBytes >= 1) ? reinterpret_cast<const uint8_t *>(req->sendBuffer)[0] : 0;
 			static uint32_t i2cReqLogged;
 			if (i2cReqLogged++ < 24) {
@@ -5504,8 +5504,9 @@ namespace {
 				}
 			}
 			bool isIorErr = (static_cast<uint32_t>(ret) & 0xFFFF0000U) == 0xE0000000U;
-			if (isEdid && (isIorErr || req->result != 0 ||
-				!edidBlockValid(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, off))) {
+			bool badFullBlock = wantBytes >= 128 &&
+				!edidBlockValid(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, off);
+			if (isEdid && (isIorErr || req->result != 0 || badFullBlock)) {
 				if (tryFallbackEdid(stages[N].name, arg, req, origI2cReplyBytes) && isIorErr)
 					ret = kIOReturnSuccess;
 			}
