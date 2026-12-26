@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -100,7 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           BIN="build/Release/UnifiedRed.kext/Contents/MacOS/UnifiedRed"
-          ls -lh build/Release/UnifiedRed-0.3.0-Release.zip
+          ls -lh build/Release/UnifiedRed-*-Release.zip
           file "$BIN"
           llvm-objdump --macho --private-header "$BIN" | grep -q KEXTBUNDLE
           echo "filetype: MH_KEXT_BUNDLE OK"
@@ -126,7 +130,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          cp build/Release/UnifiedRed-0.3.0-Release.zip "UnifiedRed-${TAG}.zip"
+          ZIP=$(ls build/Release/UnifiedRed-*-Release.zip | head -n 1)
+          cp "$ZIP" "UnifiedRed-${TAG}.zip"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "UnifiedRed-${TAG}.zip" --clobber
           else
@@ -140,14 +145,15 @@ jobs:
           - Master kill-switch: -crnolowvram"
           fi
       - name: Publish rolling GitHub Release on exp/low-vram-ndrv
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/exp/low-vram-ndrv' || github.event_name == 'workflow_dispatch')
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/exp/low-vram-ndrv'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           TAG="exp-lowvram-latest"
           SHA_SHORT="${GITHUB_SHA::7}"
-          cp build/Release/UnifiedRed-0.3.0-Release.zip "UnifiedRed-exp-latest.zip"
+          ZIP=$(ls build/Release/UnifiedRed-*-Release.zip | head -n 1)
+          cp "$ZIP" "UnifiedRed-exp-latest.zip"
           NOTES="Rolling CI build from ${GITHUB_REF_NAME} @ ${SHA_SHORT} (run ${GITHUB_RUN_ID})."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "UnifiedRed-exp-latest.zip" --clobber
