@@ -7182,7 +7182,9 @@ static void smuLoadFirmware(void *cail) {
 	}
 	uint32_t savedFbLoc = mmio[Reg::MC_VM_FB_LOCATION];
 	uint32_t savedHdp = mmio[Reg::HDP_NONSURFACE_BASE];
-	bool useBiosFb = fbRelocOld && fbRelocBase && savedFbLoc != fbRelocOld && !checkKernelArgument("-crsmunobiosfb");
+	// Live MC_VM_FB_LOCATION/HDP_NONSURFACE_BASE swap breaks active display scanout (purple lines) and
+	// corrupts BAR0/HDP writes on Stoney; keep 0-based FB unless explicitly opted in via -crsmubiosfb.
+	bool useBiosFb = fbRelocOld && fbRelocBase && savedFbLoc != fbRelocOld && checkKernelArgument("-crsmubiosfb");
 	uint64_t smuMc = useBiosFb ? (fbRelocBase + regionFb) : smuLoad.mc;
 	struct FbLocGuard {
 		volatile uint32_t *m;
@@ -7213,7 +7215,9 @@ static void smuLoadFirmware(void *cail) {
 			bar0Phys = range->getPhysicalAddress();
 			bar0Size = range->getLength();
 		}
-	bool useBar0 = bar0Phys && (regionFb + RegionSize <= bar0Size) && !checkKernelArgument("-crsmunobar0");
+	// Default to direct physical carve-out DRAM (BAR0 writes can silently drop after FB relocation;
+	// -crsmubar0 opts into BAR0). Fallback runs automatically if TOC readback verification fails.
+	bool useBar0 = bar0Phys && (regionFb + RegionSize <= bar0Size) && checkKernelArgument("-crsmubar0");
 	uint64_t mapPhys = useBar0 ? (bar0Phys + regionFb) : smuLoad.phys;
 	auto *desc = IOMemoryDescriptor::withPhysicalAddress(mapPhys, RegionSize, kIODirectionInOut);
 	auto *map = desc ? desc->map(kIOMapInhibitCache) : nullptr;
@@ -7361,8 +7365,45 @@ static void smuLoadFirmware(void *cail) {
 			od->release();
 		}
 	}
-	diskLogEvent("smu verify: via=%s map=%llx hdpFlush=%x toc=%x/%x/%x/%x other=%x/%x/%x/%x",
-		useBar0 ? "bar0" : "phys", mapPhys, hdpFlushRd, v0, v1, v2, v3, o0, o1, o2, o3);
+	uint32_t expectedToc0 = 0xFFFF0000U | (static_cast<uint32_t>(jobList[1]) << 8) | static_cast<uint32_t>(jobList[0]);
+	diskLogEvent("smu verify: via=%s map=%llx hdpFlush=%x toc=%x/%x/%x/%x (exp %x) other=%x/%x/%x/%x",
+		useBar0 ? "bar0" : "phys", mapPhys, hdpFlushRd, v0, v1, v2, v3, expectedToc0, o0, o1, o2, o3);
+	if (v0 != expectedToc0 && otherPhys) {
+		if (auto *fbDesc = IOMemoryDescriptor::withPhysicalAddress(otherPhys, RegionSize, kIODirectionInOut)) {
+			if (auto *fbMap = fbDesc->map(kIOMapInhibitCache)) {
+				auto *fbRegion = reinterpret_cast<uint8_t *>(fbMap->getVirtualAddress());
+				memcpy(fbRegion, region, UcodeOffset);
+				for (size_t i = 0; i < imageNum; i++)
+					memcpy(fbRegion + ucodeAt[i], ucode[i]->data, ucodeSize[i]);
+				memcpy(fbRegion + jtAt, mec->data + mec->jtOffset, jtSize);
+				if (smuCarrizo && jt2Size)
+					memcpy(fbRegion + jt2At, ucode[7]->data + ucode[7]->jtOffset, jt2Size);
+				__sync_synchronize();
+				mmio[0x1520] = 0;
+				(void)mmio[0x1520];
+				auto *fbTocW = reinterpret_cast<volatile uint32_t *>(fbRegion + TocOffset);
+				v0 = fbTocW[0]; v1 = fbTocW[8]; v2 = fbTocW[9]; v3 = fbTocW[10];
+				diskLogEvent("smu verify fallback: via=%s map=%llx toc=%x/%x/%x/%x (exp %x)",
+					useBar0 ? "phys" : "bar0", otherPhys, v0, v1, v2, v3, expectedToc0);
+				OSSafeReleaseNULL(map);
+				OSSafeReleaseNULL(desc);
+				map = fbMap;
+				desc = fbDesc;
+				useBar0 = !useBar0;
+				mapPhys = otherPhys;
+			} else {
+				fbDesc->release();
+			}
+		}
+	}
+	if (v0 != expectedToc0) {
+		diskLogEvent("smu verify FAILED: toc[0]=%x != exp %x; aborting before ExecuteJob", v0, expectedToc0);
+		fbGuard.restore();
+		OSSafeReleaseNULL(map);
+		OSSafeReleaseNULL(desc);
+		smuLoad.result = "TOC write verify failed";
+		return;
+	}
 
 	// smu8_request_smu_load_fw.
 	uint64_t start = uptimeMs();
