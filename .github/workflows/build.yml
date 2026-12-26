@@ -106,9 +106,9 @@ jobs:
           BIN="build/Release/UnifiedRed.kext/Contents/MacOS/UnifiedRed"
           ls -lh build/Release/UnifiedRed-*-Release.zip
           file "$BIN"
-          llvm-objdump --macho --private-header "$BIN" | grep -q KEXTBUNDLE
+          llvm-objdump --macho --private-header "$BIN" | grep KEXTBUNDLE >/dev/null
           echo "filetype: MH_KEXT_BUNDLE OK"
-          llvm-nm "$BIN" | grep -q ' _kmod_info'
+          llvm-nm "$BIN" | grep ' _kmod_info' >/dev/null
           echo "kmod_info: present OK"
           echo "undefined symbols: $(llvm-nm -u "$BIN" | wc -l)"
           if llvm-nm -u "$BIN" | grep -E '^_{2,3}(cxa_|Unwind|gxx_)'; then
