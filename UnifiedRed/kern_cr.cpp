@@ -1779,8 +1779,6 @@ void CRDriver::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			blockProbe(patcher, index, slide, size, "__ZN14AGPMController5probeEP9IOServicePi", "-crnoagpm");
 			blockProbe(patcher, index, slide, size, "__ZN4AGPM5probeEP9IOServicePi", "-crnoagpm");
 		} else if (i == KextAgdp) {
-			if (!checkKernelArgument("-crnomacgpu"))
-				patchAgdpBoardId(patcher, i);
 			if (checkKernelArgument("-crnoagdp")) {
 				const char *sym = "__ZN25AppleGraphicsDevicePolicy5startEP9IOService";
 				if (patcher.solveSymbol(index, sym, slide, size)) {
@@ -1796,6 +1794,8 @@ void CRDriver::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 					SYSLOG("cr", "-crnoagdp: %s not in AGDP kext (err %d), skipping", sym, patcher.getError());
 					patcher.clearError();
 				}
+			} else if (!checkKernelArgument("-crnomacgpu")) {
+				patchAgdpBoardId(patcher, i);
 			}
 		} else if (i == KextAgdc) {
 			if (checkKernelArgument("-crnoagdp")) {
@@ -3663,17 +3663,20 @@ static void hpdPolarityFix() {
 
 // Prepare a DDC line (0-based, 0..5) for the hardware I2C engine at ddcKhz (default 50 kHz, matching Linux DC).
 static void ddcPrepLine(uint32_t line, const char *caller) {
-	if (!gpuMmio || line >= 6)
+	if (!gpuMmio || line >= 6 || __atomic_load_n(&gpuSleeping, __ATOMIC_RELAXED))
 		return;
 	if (ddcPrepOff < 0)
 		ddcPrepOff = checkKernelArgument("-crnoddcprep") ? 1 : 0;
 	if (ddcPrepOff > 0)
 		return;
+	static bool ddcKhzForced;
 	if (!ddcKhz) {
 		uint32_t khz = 50;
 		uint32_t argKhz = 0;
-		if (PE_parse_boot_argn("crddckhz", &argKhz, sizeof(argKhz)) && argKhz >= 10 && argKhz <= 100)
+		if (PE_parse_boot_argn("crddckhz", &argKhz, sizeof(argKhz)) && argKhz >= 10 && argKhz <= 100) {
 			khz = argKhz;
+			ddcKhzForced = true;
+		}
 		ddcKhz = khz;
 	}
 	uint32_t speedReg = 0x16DE + 2 * line, setupReg = speedReg + 1, maskReg = 0x4868 + 4 * line, timeBase = 0x13B;
@@ -3685,15 +3688,23 @@ static void ddcPrepLine(uint32_t line, const char *caller) {
 	}
 	if (speedReg == Dce8Map::None || setupReg == Dce8Map::None || maskReg == Dce8Map::None || timeBase == Dce8Map::None)
 		return;
+	static uint32_t ddcPrepBusy;
+	if (__atomic_exchange_n(&ddcPrepBusy, 1U, __ATOMIC_ACQUIRE))
+		return;
 	uint32_t mask = gpuMmio[maskReg], speed = gpuMmio[speedReg], setup = gpuMmio[setupReg];
 	uint32_t tb = gpuMmio[timeBase];
+	if (mask == 0xFFFFFFFFU || speed == 0xFFFFFFFFU || setup == 0xFFFFFFFFU || tb == 0xFFFFFFFFU) {
+		__atomic_store_n(&ddcPrepBusy, 0U, __ATOMIC_RELEASE);
+		return;
+	}
 	uint32_t refBaseDiv = tb & 0x7F, xtalRefDiv = (tb >> 8) & 0x7F;
 	if (!xtalRefDiv)
 		xtalRefDiv = 2;
 	uint32_t refKhz = refBaseDiv ? refBaseDiv * 1000 : 48000;
 	uint32_t prescale = refKhz / xtalRefDiv / ddcKhz;
 	uint32_t newMask = mask & ~0x101U;
-	uint32_t newSpeed = ((speed >> 16) != prescale) ? ((prescale << 16) | (2U << 8) | 2) : speed;
+	uint32_t curPrescale = speed >> 16;
+	uint32_t newSpeed = (!curPrescale || (ddcKhzForced && curPrescale != prescale)) ? ((prescale << 16) | (2U << 8) | 2) : speed;
 	uint32_t newSetup = !(setup & 0x40) ? ((setup & 0x00FFFFFFU) | (255U << 24) | 0x40) : setup;
 	__atomic_fetch_or(&ddcPreppedLines, 1U << line, __ATOMIC_RELAXED);
 	if (newMask != mask)
@@ -3702,6 +3713,7 @@ static void ddcPrepLine(uint32_t line, const char *caller) {
 		gpuMmio[speedReg] = newSpeed;
 	if (newSetup != setup)
 		gpuMmio[setupReg] = newSetup;
+	__atomic_store_n(&ddcPrepBusy, 0U, __ATOMIC_RELEASE);
 	static uint32_t prepLogged;
 	if ((newMask != mask || newSpeed != speed || newSetup != setup) && prepLogged++ < 16)
 		diskLogEvent("hdmi: DDC%u (%s, %u kHz): pad mask %x -> %x, speed %x -> %x, setup %x -> %x (time base %x)",
@@ -3762,7 +3774,8 @@ static bool shortEdidReplyBad(const uint8_t *buf, uint32_t gotBytes, uint32_t wa
 		if (buf[i] != 0x00) allZero = false;
 		if (buf[i] != 0xFF) allFF = false;
 	}
-	return allZero || allFF;
+	// Valid EDID descriptor/extension chunks at off != 0 legitimately contain all-zero padding.
+	return allFF || (off == 0 && allZero);
 }
 
 static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req, uint32_t origReplyBytes) {
@@ -3848,6 +3861,9 @@ static IOReturn wrapGetEdidFromStream(void *that, void *param, size_t size) {
 				s->status = 1;
 				ret = kIOReturnNotFound;
 			}
+		} else if (ret == kIOReturnSuccess && st != 0) {
+			s->status = 1;
+			ret = kIOReturnNotFound;
 		}
 	} else if (!isHdmiPort && ret == kIOReturnSuccess && st != 0) {
 		s->status = 1;
@@ -4764,7 +4780,9 @@ void CRDriver::watcherThread(void *arg, wait_result_t) {
 				if (gpuMmio && s.ringGpu) {
 					uint64_t fbBase = static_cast<uint64_t>(gpuMmio[Reg::MC_VM_FB_LOCATION] & 0xFFFF) << 24;
 					uint64_t wbMc = (static_cast<uint64_t>(s.wptrAddrHi & 0xFF) << 32) | (s.wptrAddrLo & ~3U);
-					uint64_t ringFb = s.ringGpu - fbBase, wbFb = wbMc - fbBase;
+					bool ringInFb = s.ringGpu >= fbBase, wbInFb = wbMc >= fbBase;
+					uint64_t ringFb = ringInFb ? (s.ringGpu - fbBase) : ~0ULL;
+					uint64_t wbFb = wbInFb ? (wbMc - fbBase) : ~0ULL;
 					uint64_t bar0 = 0, bar0Size = 0;
 					if (auto *gpu = OSDynamicCast(IOPCIDevice, vbiosOwner))
 						if (auto *range = gpu->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
@@ -4772,7 +4790,7 @@ void CRDriver::watcherThread(void *arg, wait_result_t) {
 							bar0Size = range->getLength();
 						}
 					uint32_t b0[4] {}, bWb = 0xDEAD;
-					if (bar0 && ringFb + 16 <= bar0Size) {
+					if (bar0 && ringInFb && ringFb <= bar0Size && bar0Size - ringFb >= 16) {
 						if (auto *d = IOMemoryDescriptor::withPhysicalAddress(bar0 + ringFb, 16, kIODirectionIn)) {
 							if (auto *mp = d->map(kIOMapInhibitCache)) {
 								memcpy(b0, reinterpret_cast<const void *>(mp->getVirtualAddress()), 16);
@@ -4781,7 +4799,7 @@ void CRDriver::watcherThread(void *arg, wait_result_t) {
 							d->release();
 						}
 					}
-					if (bar0 && wbFb + 4 <= bar0Size) {
+					if (bar0 && wbInFb && wbFb <= bar0Size && bar0Size - wbFb >= 4) {
 						if (auto *d = IOMemoryDescriptor::withPhysicalAddress(bar0 + wbFb, 4, kIODirectionIn)) {
 							if (auto *mp = d->map(kIOMapInhibitCache)) {
 								memcpy(&bWb, reinterpret_cast<const void *>(mp->getVirtualAddress()), 4);
@@ -5879,7 +5897,7 @@ static void *vmmChannelAfter;
 static uint8_t *vmmTotalImms[6];
 static uint8_t *vmmMainImms[3];
 static uint32_t vmmTotalHits, vmmMainHits, vmmPoolMb = 68;
-static bool vmmPoolShrunk;
+static uint32_t vmmShrinkState;  // 0 = idle, 1 = patching, 2 = done
 
 static void vmmScanFunc(mach_vm_address_t func, uint32_t maxBytes, uint32_t expTotal, uint32_t expMain) {
 	if (!func)
@@ -5925,7 +5943,7 @@ static void vmmFindImmediates(KernelPatcher &patcher, size_t index, mach_vm_addr
 }
 
 static void vmmApplyShrink() {
-	if (vmmPoolShrunk || checkKernelArgument("-crnovmmshrink"))
+	if (__atomic_load_n(&vmmShrinkState, __ATOMIC_ACQUIRE) != 0 || checkKernelArgument("-crnovmmshrink"))
 		return;
 	if (vmmTotalHits != 6 || vmmMainHits != 3) {
 		traceNote("vmm: shrink skip (%u/6, %u/3) ", vmmTotalHits, vmmMainHits);
@@ -5938,19 +5956,24 @@ static void vmmApplyShrink() {
 	uint32_t totalMb = forced ? reqMb : 16u;
 	if (totalMb >= 68u)
 		return;
+	uint32_t expected = 0;
+	if (!__atomic_compare_exchange_n(&vmmShrinkState, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		return;
 	uint32_t pageoffMb = totalMb >= 8u ? 2u : 1u;
 	uint32_t mainMb = totalMb - pageoffMb;
 	uint32_t totalBytes = totalMb * 0x100000u;
 	uint32_t mainBytes = mainMb * 0x100000u;
-	if (MachInfo::setKernelWriting(true, nullptr) != KERN_SUCCESS)
+	if (MachInfo::setKernelWriting(true, nullptr) != KERN_SUCCESS) {
+		__atomic_store_n(&vmmShrinkState, 0U, __ATOMIC_RELEASE);
 		return;
+	}
 	for (uint32_t i = 0; i < 6; i++)
 		memcpy(vmmTotalImms[i], &totalBytes, sizeof(totalBytes));
 	for (uint32_t i = 0; i < 3; i++)
 		memcpy(vmmMainImms[i], &mainBytes, sizeof(mainBytes));
 	MachInfo::setKernelWriting(false, nullptr);
 	vmmPoolMb = totalMb;
-	vmmPoolShrunk = true;
+	__atomic_store_n(&vmmShrinkState, 2U, __ATOMIC_RELEASE);
 	traceNote("vmm: pool 68->%uMB (%u+%u) ", totalMb, mainMb, pageoffMb);
 	diskLogEvent("lowvram: shrunk AMDHWVMM reserved pool 68 MB -> %u MB (%u MB main + %u MB pageoff)",
 		totalMb, mainMb, pageoffMb);
@@ -7296,24 +7319,28 @@ static void smuLoadFirmware(void *cail) {
 	fbGuard.restore();
 	smuStep(5);
 
-	// smu8_load_mec_firmware: halt both MEC pipes, then CP_CPC_IC_BASE_CNTL (VMID 0, ATC 0, CACHE_POLICY 0, MTYPE 1)
-	// and CP_CPC_IC_BASE_LO/HI = the MEC image.
-	constexpr uint32_t CP_MEC_CNTL = 0x208D, CP_CPC_IC_BASE_LO = 0x30B9, CP_CPC_IC_BASE_HI = 0x30BA,
-	                   CP_CPC_IC_BASE_CNTL = 0x30BB;
-	uint64_t mecMc = smuLoad.mc + ucodeAt[Mec];
-	mmio[CP_MEC_CNTL] = mmio[CP_MEC_CNTL] | 0x50000000;
-	mmio[CP_CPC_IC_BASE_CNTL] = (mmio[CP_CPC_IC_BASE_CNTL] & ~0x1980000FU) | 1U << 27;
-	mmio[CP_CPC_IC_BASE_LO] = static_cast<uint32_t>(mecMc) & 0xFFFFF000;
-	mmio[CP_CPC_IC_BASE_HI] = static_cast<uint32_t>(mecMc >> 32) & 0xFFFF;
-	smuLoad.mecBase[0] = mmio[CP_CPC_IC_BASE_LO];
-	smuLoad.mecBase[1] = mmio[CP_CPC_IC_BASE_HI];
-	smuLoad.mecBase[2] = mmio[CP_CPC_IC_BASE_CNTL];
+	bool loaded = (status & loadMask) == loadMask;
+	if (loaded) {
+		// smu8_load_mec_firmware: halt both MEC pipes, then CP_CPC_IC_BASE_CNTL (VMID 0, ATC 0, CACHE_POLICY 0, MTYPE 1)
+		// and CP_CPC_IC_BASE_LO/HI = the MEC image.
+		constexpr uint32_t CP_MEC_CNTL = 0x208D, CP_CPC_IC_BASE_LO = 0x30B9, CP_CPC_IC_BASE_HI = 0x30BA,
+		                   CP_CPC_IC_BASE_CNTL = 0x30BB;
+		uint64_t mecMc = smuLoad.mc + ucodeAt[Mec];
+		mmio[CP_MEC_CNTL] = mmio[CP_MEC_CNTL] | 0x50000000;
+		mmio[CP_CPC_IC_BASE_CNTL] = (mmio[CP_CPC_IC_BASE_CNTL] & ~0x1980000FU) | 1U << 27;
+		mmio[CP_CPC_IC_BASE_LO] = static_cast<uint32_t>(mecMc) & 0xFFFFF000;
+		mmio[CP_CPC_IC_BASE_HI] = static_cast<uint32_t>(mecMc >> 32) & 0xFFFF;
+		smuLoad.mecBase[0] = mmio[CP_CPC_IC_BASE_LO];
+		smuLoad.mecBase[1] = mmio[CP_CPC_IC_BASE_HI];
+		smuLoad.mecBase[2] = mmio[CP_CPC_IC_BASE_CNTL];
+	}
 	smuStep(6);
 
 	OSSafeReleaseNULL(map);
 	OSSafeReleaseNULL(desc);
-	smuLoad.result = (status & loadMask) == loadMask ? "loaded" : "timed out";
-	smuFreshLoad = true;
+	smuLoad.result = loaded ? "loaded" : "timed out";
+	if (loaded)
+		smuFreshLoad = true;
 	traceNote("smuload=%x->%x ", smuLoad.before, smuLoad.after);
 	diskLogEvent("smu load: %s resp=%x/%x/%x/%x/%x/%x status=%x->%x (%u ms)",
 		smuLoad.result, smuLoad.resp[0], smuLoad.resp[1], smuLoad.resp[2],
@@ -9952,16 +9979,19 @@ static void moveIhRing(void *manager) {
 	bool viaBar0 = false;
 	if (!gcn2Gpu && gpuMmio && !checkKernelArgument("-crnoihbar0")) {
 		uint64_t fbBase = static_cast<uint64_t>(gpuMmio[Reg::MC_VM_FB_LOCATION] & 0xFFFF) << 24;
-		uint64_t ringFb = ringMc - fbBase;
-		if (auto *gpu = OSDynamicCast(IOPCIDevice, vbiosOwner))
-			if (auto *range = gpu->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
-				uint64_t bar0 = range->getPhysicalAddress();
-				uint64_t bar0Size = range->getLength();
-				if (bar0 && ringFb + size + 0x1000 <= bar0Size) {
-					mapPhys = bar0 + ringFb;
-					viaBar0 = true;
+		if (ringMc >= fbBase) {
+			uint64_t ringFb = ringMc - fbBase;
+			uint64_t need = static_cast<uint64_t>(size) + 0x1000ULL;
+			if (auto *gpu = OSDynamicCast(IOPCIDevice, vbiosOwner))
+				if (auto *range = gpu->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
+					uint64_t bar0 = range->getPhysicalAddress();
+					uint64_t bar0Size = range->getLength();
+					if (bar0 && ringFb <= bar0Size && bar0Size - ringFb >= need) {
+						mapPhys = bar0 + ringFb;
+						viaBar0 = true;
+					}
 				}
-			}
+		}
 	}
 	auto *desc = IOMemoryDescriptor::withPhysicalAddress(mapPhys, size + 0x1000, kIODirectionInOut);
 	ihRingMap = desc ? desc->map(kIOMapInhibitCache) : nullptr;
@@ -9972,9 +10002,11 @@ static void moveIhRing(void *manager) {
 	}
 	ihMovedGpu = ringMc;
 	ihRingSize = size;
+	if (viaBar0 && gpuMmio) {
+		gpuMmio[0x1520] = 0;  // HDP_MEM_COHERENCY_FLUSH_CNTL before arming IH ring
+		(void)gpuMmio[0x1520];
+	}
 	reapplyIhRing(manager);
-	if (viaBar0 && gpuMmio)
-		gpuMmio[0x1520] = 0;  // HDP_MEM_COHERENCY_FLUSH_CNTL
 	ihMoveResult = "moved";
 	traceNote("ihring=%llx(%s) ", ihMovedGpu, viaBar0 ? "bar0" : "phys");
 	diskLogEvent("ih ring mapped via %s: mapPhys=%llx ringMc=%llx size=%x",
@@ -10406,11 +10438,13 @@ IOReturn CRDriver::wrapInstallInterrupts(void *that) {
 // DIG1 in HDMI mode, until a wake ran this (log 1746955837: DENTIST_DISPCLK_CNTL 0x64190064, DID 0x64 = 100 MHz from
 // the 3.6 GHz VCO, before; 847 MHz after, and the picture came up).
 static uint32_t dispclkSet;  // DENTIST_DISPCLK_CNTL after our display engine clock set, 0 if not set
-static void displaySetup(void *that, uint32_t flag, const char *when, mach_vm_address_t orgTable) {
+static void displaySetup(void *that, uint32_t flag, const char *when, mach_vm_address_t orgTable, int8_t singlePipe = -1) {
 	auto org = reinterpret_cast<uint8_t (*)(void *, uint32_t, void *, uint32_t)>(orgTable);
 	if (!checkKernelArgument("-crnowakerestore")) {
 		uint8_t results[4] {};
-		for (uint8_t pipe = 0; pipe < 2; pipe++) {
+		uint8_t first = (singlePipe >= 0 && singlePipe < 2) ? static_cast<uint8_t>(singlePipe) : 0;
+		uint8_t last = (singlePipe >= 0 && singlePipe < 2) ? static_cast<uint8_t>(singlePipe + 1) : 2;
+		for (uint8_t pipe = first; pipe < last; pipe++) {
 			uint8_t pg[16] {};
 			pg[0] = pipe;
 			pg[1] = 7;  // ATOM_INIT
@@ -10453,7 +10487,8 @@ static void displaySetup(void *that, uint32_t flag, const char *when, mach_vm_ad
 				pc[11] = 0x40;  // PIXEL_CLOCK_V6_MISC_GEN_DPREFCLK
 				ok2 = org(that, AtomPixelClockTable, pc, flag);
 			}
-			dispclkSet = gpuMmio ? gpuMmio[0x124] : 0;
+			if ((ok1 & 1) && gpuMmio)
+				dispclkSet = gpuMmio[0x124];
 			diskLogEvent("%s: display engine clock %u0 kHz via SetPixelClock DFS: ok %u, then GEN_DPREFCLK %s; DENTIST "
 				"%x -> %x -> %x, DTO0 modulo %x -> %x -> %x", when, dispclk, ok1 & 1, modulo1 ? "not needed" : ok2 & 1 ? "ok" :
 				"failed", dentist, dentist1, gpuMmio ? gpuMmio[0x124] : 0, modulo, modulo1, gpuMmio ? gpuMmio[0x142] : 0);
@@ -10526,7 +10561,8 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 			tmdsFixOff = checkKernelArgument("-crnotmdsfix") ? 1 : 0;
 		// Not the eDP panel's calls (connector 0x14): Apple's eDP DISABLE also comes with DIG mode 2.
 		if (!tmdsFixOff && (bytes[6] == 2 || bytes[6] == 3) && bytes[3] != 4 && bytes[5] != 0x14) {
-			lastTmdsMode = bytes[6];
+			if (bytes[3] != 0)
+				lastTmdsMode = bytes[6];
 			uint8_t before[3] {bytes[5], bytes[7], bytes[8]};
 			if (bytes[5] == 0x0D)
 				bytes[5] = 0x0C;
@@ -10603,7 +10639,7 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 			lastTmdsMode = bytes[10];
 		} else if (!pclkTmdsOff && bytes[10] == 0 && bytes[8] <= 2 &&
 			(bytes[0] | bytes[1] << 8 | bytes[2] << 16)) {
-			uint8_t tmdsMode = crtcTmdsMode[crtc] ? crtcTmdsMode[crtc] : (lastTmdsMode ? lastTmdsMode : (hdmiConnectorIdx >= 0 ? 3 : 0));
+			uint8_t tmdsMode = crtcTmdsMode[crtc] ? crtcTmdsMode[crtc] : lastTmdsMode;
 			if (tmdsMode) {
 				bytes[10] = tmdsMode;
 			patched = 0x80;
@@ -10840,9 +10876,17 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 					AtomDispPowerGatingTable, pg, flag);
 			uint32_t dentist = gpuMmio[0x124];
 			uint32_t did = dentist & 0x7F;
-			bool reclock = !dispclkSet || did >= 0x40 || did != (dispclkSet & 0x7F);
-			if (reclock)
-				displaySetup(that, flag, "crtc enable", callback->orgExecuteBiosCommandTable);
+			static uint32_t crtcReclockFails;
+			bool needReclock = !dispclkSet || did >= 0x40 || did != (dispclkSet & 0x7F);
+			bool reclock = needReclock && crtcReclockFails < 3;
+			if (reclock) {
+				displaySetup(that, flag, "crtc enable", callback->orgExecuteBiosCommandTable,
+					pipe < 2 ? static_cast<int8_t>(pipe) : static_cast<int8_t>(-1));
+				if ((gpuMmio[0x124] & 0x7F) >= 0x40)
+					crtcReclockFails++;
+				else
+					crtcReclockFails = 0;
+			}
 			static uint32_t crtcLogged;
 			if (reclock && __atomic_fetch_add(&crtcLogged, 1, __ATOMIC_RELAXED) < 8)
 				diskLogEvent("crtc %u enable: power gating off %u; display engine clock set again (DENTIST %x, set %x)", pipe,
