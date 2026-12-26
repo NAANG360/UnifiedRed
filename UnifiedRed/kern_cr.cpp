@@ -860,6 +860,7 @@ static const char *pathFramebuffer[] {"/System/Library/Extensions/AMDFramebuffer
 static const char *pathAgpm[] {
 	"/System/Library/Extensions/AppleGraphicsPowerManagement.kext/Contents/MacOS/AppleGraphicsPowerManagement"};
 static const char *pathAgdp[] {"/System/Library/Extensions/AppleGraphicsControl.kext/Contents/PlugIns/AppleGraphicsDevicePolicy.kext/Contents/MacOS/AppleGraphicsDevicePolicy"};
+static const char *pathAgdc[] {"/System/Library/Extensions/AppleGraphicsControl.kext/Contents/PlugIns/AppleGraphicsDeviceControl.kext/Contents/MacOS/AppleGraphicsDeviceControl"};
 // Catalina's IOPCIFamily still has the flat bundle layout.
 static const char *pathPci[] {"/System/Library/Extensions/IOPCIFamily.kext/Contents/MacOS/IOPCIFamily",
 	"/System/Library/Extensions/IOPCIFamily.kext/IOPCIFamily"};
@@ -878,6 +879,7 @@ enum KextIndex : size_t {
 	KextFramebuffer,
 	KextAgpm,
 	KextAgdp,
+	KextAgdc,
 	KextPci,
 	KextBacklight,
 	KextCIController,
@@ -904,7 +906,10 @@ static KernelPatcher::KextInfo kexts[KextCount] {
 	[KextFramebuffer] = {"com.apple.kext.AMDFramebuffer", pathFramebuffer, arrsize(pathFramebuffer), {}, {},
 		KernelPatcher::KextInfo::Unloaded},
 	[KextAgpm] = {"com.apple.driver.AGPM", pathAgpm, arrsize(pathAgpm), {}, {}, KernelPatcher::KextInfo::Unloaded},
-	[KextAgdp] = {"com.apple.driver.AppleGraphicsDevicePolicy", pathAgdp, arrsize(pathAgdp), {}, {},
+	// Both AGDP and AGDC can be prelinked in Sonoma/Sequoia boot KC; {true} matches WhateverGreen.
+	[KextAgdp] = {"com.apple.driver.AppleGraphicsDevicePolicy", pathAgdp, arrsize(pathAgdp), {true}, {},
+		KernelPatcher::KextInfo::Unloaded},
+	[KextAgdc] = {"com.apple.driver.AppleGraphicsDeviceControl", pathAgdc, arrsize(pathAgdc), {true}, {},
 		KernelPatcher::KextInfo::Unloaded},
 	// Already loaded (boot KC) by the time Lilu runs.
 	[KextPci] = {"com.apple.iokit.IOPCIFamily", pathPci, arrsize(pathPci), {true}, {}, KernelPatcher::KextInfo::Unloaded},
@@ -1777,15 +1782,35 @@ void CRDriver::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			if (!checkKernelArgument("-crnomacgpu"))
 				patchAgdpBoardId(patcher, i);
 			if (checkKernelArgument("-crnoagdp")) {
-				const char *sym = "__ZN32AppleGraphicsDeviceControlClient5startEP9IOService";
+				const char *sym = "__ZN25AppleGraphicsDevicePolicy5startEP9IOService";
 				if (patcher.solveSymbol(index, sym, slide, size)) {
 					KernelPatcher::RouteRequest request {sym, wrapStartFail};
-					if (!routeChecked(patcher, index, request, slide, size)) {
-						SYSLOG("cr", "-crnoagdp: failed to route (error %d)", patcher.getError());
+					if (routeChecked(patcher, index, request, slide, size)) {
+						SYSLOG("cr", "-crnoagdp: blocked AppleGraphicsDevicePolicy::start");
+						diskLogEvent("-crnoagdp: blocked AppleGraphicsDevicePolicy::start");
+					} else {
+						SYSLOG("cr", "-crnoagdp: failed to route AGDP::start (error %d)", patcher.getError());
 						patcher.clearError();
 					}
 				} else {
 					SYSLOG("cr", "-crnoagdp: %s not in AGDP kext (err %d), skipping", sym, patcher.getError());
+					patcher.clearError();
+				}
+			}
+		} else if (i == KextAgdc) {
+			if (checkKernelArgument("-crnoagdp")) {
+				const char *sym = "__ZN32AppleGraphicsDeviceControlClient5startEP9IOService";
+				if (patcher.solveSymbol(index, sym, slide, size)) {
+					KernelPatcher::RouteRequest request {sym, wrapStartFail};
+					if (routeChecked(patcher, index, request, slide, size)) {
+						SYSLOG("cr", "-crnoagdp: blocked AppleGraphicsDeviceControlClient::start");
+						diskLogEvent("-crnoagdp: blocked AppleGraphicsDeviceControlClient::start");
+					} else {
+						SYSLOG("cr", "-crnoagdp: failed to route AGDCClient::start (error %d)", patcher.getError());
+						patcher.clearError();
+					}
+				} else {
+					SYSLOG("cr", "-crnoagdp: %s not in AGDC kext (err %d), skipping", sym, patcher.getError());
 					patcher.clearError();
 				}
 			}
@@ -9331,7 +9356,7 @@ bool CRDriver::wrapStartFail(IOService *, IOService *) { return false; }
 void CRDriver::patchAgdpBoardId(KernelPatcher &patcher, size_t kext) {
 	static const uint8_t find[] {'b', 'o', 'a', 'r', 'd', '-', 'i', 'd', 0};
 	static const uint8_t replace[] {'b', 'o', 'a', 'r', 'd', '-', 'i', 'x', 0};
-	KernelPatcher::LookupPatch patch {&kexts[kext], find, replace, sizeof(find), 1};
+	KernelPatcher::LookupPatch patch {&kexts[kext], find, replace, sizeof(find), 0};
 	patcher.applyLookupPatch(&patch);
 	if (patcher.getError() == KernelPatcher::Error::NoError) {
 		SYSLOG("cr", "macgpu: AGDP board-id lookup neutralised");
@@ -10493,6 +10518,7 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 	// 0x0D (HDMI type B, dual link) for the D509BA's HDMI type A (VBIOS object 0x310C); ucDigEncoderSel 0 ("after DCE80
 	// the DIG front end is programmed by the driver", Apple passes 0x02 on INIT and stack garbage on ENABLE); coherent
 	// mode off. -crnotmdsfix leaves them.
+	static uint8_t lastTmdsMode;
 	if (table == AtomTransmitterTable && params) {
 		auto *bytes = static_cast<uint8_t *>(params);
 		static int tmdsFixOff = -1;
@@ -10500,6 +10526,7 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 			tmdsFixOff = checkKernelArgument("-crnotmdsfix") ? 1 : 0;
 		// Not the eDP panel's calls (connector 0x14): Apple's eDP DISABLE also comes with DIG mode 2.
 		if (!tmdsFixOff && (bytes[6] == 2 || bytes[6] == 3) && bytes[3] != 4 && bytes[5] != 0x14) {
+			lastTmdsMode = bytes[6];
 			uint8_t before[3] {bytes[5], bytes[7], bytes[8]};
 			if (bytes[5] == 0x0D)
 				bytes[5] = 0x0C;
@@ -10571,16 +10598,20 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 		if (pclkTmdsOff < 0)
 			pclkTmdsOff = checkKernelArgument("-crnotmdsfix") ? 1 : 0;
 		uint8_t crtc = bytes[3] & 7;
-		if (bytes[10] == 2 || bytes[10] == 3)
+		if (bytes[10] == 2 || bytes[10] == 3) {
 			crtcTmdsMode[crtc] = bytes[10];
-		else if (!pclkTmdsOff && bytes[10] == 0 && bytes[8] <= 2 && crtcTmdsMode[crtc] &&
+			lastTmdsMode = bytes[10];
+		} else if (!pclkTmdsOff && bytes[10] == 0 && bytes[8] <= 2 &&
 			(bytes[0] | bytes[1] << 8 | bytes[2] << 16)) {
-			bytes[10] = crtcTmdsMode[crtc];
+			uint8_t tmdsMode = crtcTmdsMode[crtc] ? crtcTmdsMode[crtc] : (lastTmdsMode ? lastTmdsMode : (hdmiConnectorIdx >= 0 ? 3 : 0));
+			if (tmdsMode) {
+				bytes[10] = tmdsMode;
 			patched = 0x80;
 			static uint32_t modeLogged;
 			if (modeLogged++ < 6)
 				diskLogEvent("hdmi: SetPixelClock CRTC %u PLL %u: encoder mode DP -> %s (%u0 kHz)", crtc, bytes[8],
 					bytes[10] == 3 ? "HDMI" : "DVI", bytes[0] | bytes[1] << 8 | bytes[2] << 16);
+			}
 		}
 	}
 	if (table == AtomPixelClockTable && params && !checkKernelArgument("-crnodppclk")) {
@@ -10808,7 +10839,8 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 				pgOk = FunctionCast(wrapExecuteBiosCommandTable, callback->orgExecuteBiosCommandTable)(that,
 					AtomDispPowerGatingTable, pg, flag);
 			uint32_t dentist = gpuMmio[0x124];
-			bool reclock = dispclkSet && (dentist & 0x7F) != (dispclkSet & 0x7F);
+			uint32_t did = dentist & 0x7F;
+			bool reclock = !dispclkSet || did >= 0x40 || did != (dispclkSet & 0x7F);
 			if (reclock)
 				displaySetup(that, flag, "crtc enable", callback->orgExecuteBiosCommandTable);
 			static uint32_t crtcLogged;
