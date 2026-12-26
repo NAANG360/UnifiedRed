@@ -2131,11 +2131,18 @@ static IOReturn sleepWakeHandler(void *, void *, UInt32 messageType, IOService *
 			}
 			break;
 		case kIOMessageSystemWillNotSleep:
+			__atomic_store_n(&panelOffPending, false, __ATOMIC_RELAXED);
+			if (sleepWatchdogCall)
+				thread_call_cancel(sleepWatchdogCall);
 			if (__atomic_exchange_n(&gpuSleeping, false, __ATOMIC_RELAXED))
 				diskLogEvent("watcher: sleep cancelled, GPU register reads resume");
 			break;
 		case kIOMessageSystemHasPoweredOn:
 			systemWakes++;
+			if (wakeWatchdogCall)
+				thread_call_cancel(wakeWatchdogCall);
+			if (sleepWatchdogCall)
+				thread_call_cancel(sleepWatchdogCall);
 			wakeFilterReport();
 			wakeEhciReport();
 			if (__atomic_exchange_n(&gpuSleeping, false, __ATOMIC_RELAXED))
@@ -2279,6 +2286,15 @@ static void tscSyncTeardown(void *) {
 	kernSetIntrs(tscIntrs[cpu]);
 }
 
+template <typename LenT>
+static inline void clampAppend(LenT &len, size_t cap, int written) {
+	if (written <= 0 || !cap)
+		return;
+	size_t cur = len > 0 ? static_cast<size_t>(len) : 0;
+	size_t add = static_cast<size_t>(written);
+	len = static_cast<LenT>((cur >= cap - 1 || add >= cap - 1 - cur) ? (cap - 1) : (cur + add));
+}
+
 static void tscSync(bool adjust, const char *when) {
 	tscCpus = 0;
 	tscAdjust = adjust;
@@ -2287,9 +2303,9 @@ static void tscSync(bool adjust, const char *when) {
 	int len = snprintf(line, sizeof(line), "TSC %s: CPU0 %llx;", when, tscSample[0]);
 	for (uint32_t i = 0; i < TscMaxCpus && len > 0 && static_cast<size_t>(len) < sizeof(line); i++)
 		if (tscCpus & (1U << i))
-			len += snprintf(line + len, sizeof(line) - static_cast<size_t>(len), " CPU%u %s%llx moved %llx", i,
+			clampAppend(len, sizeof(line), snprintf(line + len, sizeof(line) - static_cast<size_t>(len), " CPU%u %s%llx moved %llx", i,
 				tscSample[i] < tscSample[0] ? "-" : "+", tscSample[i] < tscSample[0] ? tscSample[0] - tscSample[i] :
-				tscSample[i] - tscSample[0], tscMoved[i]);
+				tscSample[i] - tscSample[0], tscMoved[i]));
 	diskLogEvent("%s", line);
 	SYSLOG("cr", "%s", line);
 }
@@ -2647,8 +2663,8 @@ static void fchGpioLog(const char *when, bool enables) {
 		if (v == ~0U)
 			continue;
 		bool show = enables ? (v & 0xE000) != 0 : (v & 0x30000000) != 0;
-		if (show)
-			len += snprintf(line + len, sizeof(line) - static_cast<size_t>(len), " %u:%08x", pin, v);
+		if (show && len >= 0 && static_cast<size_t>(len) < sizeof(line))
+			clampAppend(len, sizeof(line), snprintf(line + len, sizeof(line) - static_cast<size_t>(len), " %u:%08x", pin, v));
 	}
 	diskLogEvent("%s (%s)", line, enables ? "pins with a wake enable, bits 13-15 S0i3/S3/S4" :
 		"pins with bit 28 interrupt / 29 wake status");
@@ -2804,8 +2820,8 @@ static void ehciFind() {
 				if ((smi[0x40 + src] & 0x1F) != gpe)
 					continue;
 				if (len > 0 && static_cast<size_t>(len) < sizeof(line))
-					len += snprintf(line + len, sizeof(line) - static_cast<size_t>(len), any ? ",%u" : " %x<-%u", any ? src : gpe,
-						src);
+					clampAppend(len, sizeof(line), snprintf(line + len, sizeof(line) - static_cast<size_t>(len), any ? ",%u" : " %x<-%u", any ? src : gpe,
+						src));
 				any = true;
 			}
 		}
@@ -2993,7 +3009,7 @@ static void patchCapsCheckpoints(KernelPatcher &patcher, mach_vm_address_t func)
 					MachInfo::setKernelWriting(false, nullptr);
 					count++;
 					if (len > 0 && static_cast<size_t>(len) < sizeof(line))
-						len += snprintf(line + len, sizeof(line) - static_cast<size_t>(len), " %u %s", count, steps[i] + 1);
+						clampAppend(len, sizeof(line), snprintf(line + len, sizeof(line) - static_cast<size_t>(len), " %u %s", count, steps[i] + 1));
 					break;
 				}
 			}
@@ -3153,8 +3169,8 @@ static void wakeAllowPrw(IOACPIPlatformDevice *acpi, const char *tag, int &len) 
 		wakeAllow[gpe / 8] |= static_cast<uint8_t>(1U << (gpe % 8));
 		wakeAllowGpes++;
 		if (len >= 0 && static_cast<size_t>(len) < sizeof(wakeAllowList))
-			len += snprintf(wakeAllowList + len, sizeof(wakeAllowList) - static_cast<size_t>(len), "%s%x (%s)",
-				wakeAllowGpes > 1 ? ", " : "", gpe, tag);
+			clampAppend(len, sizeof(wakeAllowList), snprintf(wakeAllowList + len, sizeof(wakeAllowList) - static_cast<size_t>(len), "%s%x (%s)",
+				wakeAllowGpes > 1 ? ", " : "", gpe, tag));
 	}
 	prw->release();
 }
@@ -3504,7 +3520,7 @@ static void backlightCheck() {
 	int len = snprintf(line, sizeof(line), "backlight check:");
 	auto add = [&](const char *fmt, auto... args) {
 		if (len >= 0 && static_cast<size_t>(len) < sizeof(line))
-			len += snprintf(line + len, sizeof(line) - static_cast<size_t>(len), fmt, args...);
+			clampAppend(len, sizeof(line), snprintf(line + len, sizeof(line) - static_cast<size_t>(len), fmt, args...));
 	};
 	if (auto *iter = IOService::getMatchingServices(IOService::nameMatching("backlight"))) {
 		while (auto *dev = OSDynamicCast(IOService, iter->getNextObject())) {
@@ -3963,17 +3979,18 @@ static void writeBreadcrumb(uint32_t t) {
 	}
 	lastHead = head;
 	lastIh = ih;
-	size_t len = static_cast<size_t>(snprintf(text, sizeof(text), "t=%u w=%u ev=%u ih=%u last:", t, writes, head, ih));
+	size_t len = 0;
+	clampAppend(len, sizeof(text), snprintf(text, sizeof(text), "t=%u w=%u ev=%u ih=%u last:", t, writes, head, ih));
 	// Newest 10 events, oldest first.
-	for (uint32_t i = head > 10 ? head - 10 : 0; i != head && len < sizeof(text); i++) {
+	for (uint32_t i = head > 10 ? head - 10 : 0; i != head && len + 1 < sizeof(text); i++) {
 		auto &event = traceRing[i % TraceRingSize];
-		len += static_cast<size_t>(snprintf(text + len, sizeof(text) - len, " %s%s=%x", event.exit ? "" : ">",
+		clampAppend(len, sizeof(text), snprintf(text + len, sizeof(text) - len, " %s%s=%x", event.exit ? "" : ">",
 			event.name ? event.name : "?", event.value));
 	}
 	// Then as much of the end of the trace summary as fits.
 	if (len + 8 < sizeof(text)) {
 		size_t summary = strlen(traceSummary), room = sizeof(text) - len - 8;
-		len += static_cast<size_t>(snprintf(text + len, sizeof(text) - len, " | %s",
+		clampAppend(len, sizeof(text), snprintf(text + len, sizeof(text) - len, " | %s",
 			traceSummary + (summary > room ? summary - room : 0)));
 	}
 	if (len >= sizeof(text))
@@ -4896,9 +4913,9 @@ void CRDriver::watcherThread(void *arg, wait_result_t) {
 				static char reason[512];
 				size_t len = static_cast<size_t>(snprintf(reason, sizeof(reason), "%sUnifiedRed watchdog: open stages:",
 					gpuDeadMs ? "GPU NOT RESPONDING (power off fully). " : ""));
-				for (size_t i = 0; i < MaxTraceStages && len < sizeof(reason); i++)
+				for (size_t i = 0; i < MaxTraceStages && len + 1 < sizeof(reason); i++)
 					if (__atomic_load_n(&stageOpen[i], __ATOMIC_RELAXED))
-						len += static_cast<size_t>(snprintf(reason + len, sizeof(reason) - len, " %s(%llu ms)",
+						clampAppend(len, sizeof(reason), snprintf(reason + len, sizeof(reason) - len, " %s(%llu ms)",
 							stageNames[i], ms - stageEnterMs[i]));
 				self->panicReport(t, now, reason);
 			}
@@ -5951,7 +5968,12 @@ static void vmmFindImmediates(KernelPatcher &patcher, size_t index, mach_vm_addr
 }
 
 static void vmmApplyShrink() {
-	if (__atomic_load_n(&vmmShrinkState, __ATOMIC_ACQUIRE) != 0 || checkKernelArgument("-crnovmmshrink"))
+	uint32_t shrinkState = __atomic_load_n(&vmmShrinkState, __ATOMIC_ACQUIRE);
+	while (shrinkState == 1U) {
+		IODelay(1);
+		shrinkState = __atomic_load_n(&vmmShrinkState, __ATOMIC_ACQUIRE);
+	}
+	if (shrinkState != 0U || checkKernelArgument("-crnovmmshrink"))
 		return;
 	if (vmmTotalHits != 6 || vmmMainHits != 3) {
 		traceNote("vmm: shrink skip (%u/6, %u/3) ", vmmTotalHits, vmmMainHits);
@@ -7005,7 +7027,7 @@ static uint64_t wrapStoneyFormatSmuDram(void *cail) {
 static uint32_t smuMailboxLock;
 static uint32_t smuMp0Lock;
 
-static uint32_t smuSendMessage(uint16_t msg, uint32_t arg) {
+static uint32_t smuSendMessage(uint16_t msg, uint32_t arg, uint32_t *outArg = nullptr) {
 	auto *mmio = gpuMmio;
 	if (!mmio)
 		return 0xA0000 | msg;
@@ -7038,9 +7060,11 @@ static uint32_t smuSendMessage(uint16_t msg, uint32_t arg) {
 	mmio[Smu8::MSG] = msg;
 	smuLastMsg = msg;
 	uint32_t resp = wait();
-	uint32_t outArg = mmio[Smu8::ARG];
+	uint32_t resArg = mmio[Smu8::ARG];
+	if (outArg)
+		*outArg = resArg;
 	__atomic_store_n(&smuMailboxLock, 0U, __ATOMIC_RELEASE);
-	diskLogEvent("smu msg %x arg %x -> resp %x, out arg %x", msg, arg, resp, outArg);
+	diskLogEvent("smu msg %x arg %x -> resp %x, out arg %x", msg, arg, resp, resArg);
 	return resp ? resp : 0xC0000 | msg;  // never answered
 }
 
@@ -7061,6 +7085,24 @@ static uint32_t smuReadSram(uint32_t address) {
 	if (locked)
 		__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
 	return val;
+}
+
+static void smuWriteSram(uint32_t address, uint32_t value) {
+	auto *mmio = gpuMmio;
+	if (!mmio)
+		return;
+	bool locked = false;
+	for (uint32_t t = 0; t < 10000; t++) {
+		if (!__atomic_exchange_n(&smuMp0Lock, 1U, __ATOMIC_ACQUIRE)) {
+			locked = true;
+			break;
+		}
+		IODelay(1);
+	}
+	mmio[Smu8::MP0PUB_IND_INDEX] = Smu8::SramBase + address;
+	mmio[Smu8::MP0PUB_IND_DATA] = value;
+	if (locked)
+		__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
 }
 
 // Steps: 1 region written, 2 DriverDramAddrHi/Lo + InitJobs, 3 ARAM save job, 4 power-profiling job, 5 boot-up job
@@ -7326,8 +7368,7 @@ static void smuLoadFirmware(void *cail) {
 	uint64_t start = uptimeMs();
 	smuLoad.before = smuReadSram(UcodeLoadStatus);
 	smuStep(1);
-	mmio[MP0PUB_IND_INDEX] = SramBase + UcodeLoadStatus;
-	mmio[MP0PUB_IND_DATA] = 0;
+	smuWriteSram(UcodeLoadStatus, 0);
 	smuLoad.resp[0] = smuSendMessage(DriverDramAddrHi, static_cast<uint32_t>(smuMc >> 32));
 	smuLoad.resp[1] = smuSendMessage(DriverDramAddrLo, static_cast<uint32_t>(smuMc));
 	smuLoad.resp[2] = smuSendMessage(InitJobs, 0);
@@ -7405,8 +7446,7 @@ static void smuReloadCp() {
 	uint64_t start = uptimeMs();
 	uint32_t before = smuReadSram(UcodeLoadStatus);
 	smuReload.before = before;
-	mmio[MP0PUB_IND_INDEX] = SramBase + UcodeLoadStatus;
-	mmio[MP0PUB_IND_DATA] = before & ~mask;
+	smuWriteSram(UcodeLoadStatus, before & ~mask);
 	smuReload.resp = smuSendMessage(ExecuteJob, smuCpReloadTask);
 	uint32_t status = 0;
 	for (uint32_t i = 0; i < 100000; i++) {
@@ -7516,13 +7556,40 @@ static const struct {
 } videoClocks[] {{"dclk", 0xD82200F0, 0xD822010C}, {"vclk", 0xD8220110, 0xD822012C}, {"eclk", 0xD8220130, 0xD822014C}};
 
 static uint32_t smcRead(uint32_t reg) {
-	gpuMmio[Smu8::MP0PUB_IND_INDEX] = reg;
-	return gpuMmio[Smu8::MP0PUB_IND_DATA];
+	auto *mmio = gpuMmio;
+	if (!mmio)
+		return 0;
+	bool locked = false;
+	for (uint32_t t = 0; t < 10000; t++) {
+		if (!__atomic_exchange_n(&smuMp0Lock, 1U, __ATOMIC_ACQUIRE)) {
+			locked = true;
+			break;
+		}
+		IODelay(1);
+	}
+	mmio[Smu8::MP0PUB_IND_INDEX] = reg;
+	uint32_t val = mmio[Smu8::MP0PUB_IND_DATA];
+	if (locked)
+		__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
+	return val;
 }
 
 static void smcWrite(uint32_t reg, uint32_t value) {
-	gpuMmio[Smu8::MP0PUB_IND_INDEX] = reg;
-	gpuMmio[Smu8::MP0PUB_IND_DATA] = value;
+	auto *mmio = gpuMmio;
+	if (!mmio)
+		return;
+	bool locked = false;
+	for (uint32_t t = 0; t < 10000; t++) {
+		if (!__atomic_exchange_n(&smuMp0Lock, 1U, __ATOMIC_ACQUIRE)) {
+			locked = true;
+			break;
+		}
+		IODelay(1);
+	}
+	mmio[Smu8::MP0PUB_IND_INDEX] = reg;
+	mmio[Smu8::MP0PUB_IND_DATA] = value;
+	if (locked)
+		__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
 }
 
 static bool videoClocksSet(const char *when) {
@@ -8029,7 +8096,7 @@ static void vceSnapshot(const char *why) {
 	char buf[560];
 	size_t len = 0;
 	for (size_t i = 0; i < arrsize(vceRegs) && len + 16 < sizeof(buf); i++)
-		len += snprintf(buf + len, sizeof(buf) - len, " %x=%x", vceRegs[i], s.regs[i]);
+		clampAppend(len, sizeof(buf), snprintf(buf + len, sizeof(buf) - len, " %x=%x", vceRegs[i], s.regs[i]));
 	diskLogEvent("vce %s (tails %u heads %u):%s", why, s.tails, s.heads, buf);
 }
 
@@ -8181,7 +8248,7 @@ static void vceLiveTick() {
 			char buf[200];
 			size_t len = 0;
 			for (size_t i = 0; i < arrsize(fb) && len + 12 < sizeof(buf); i++)
-				len += snprintf(buf + len, sizeof(buf) - len, " %x", fb[i]);
+				clampAppend(len, sizeof(buf), snprintf(buf + len, sizeof(buf) - len, " %x", fb[i]));
 			diskLogEvent("vce feedback %llx:%s", fbVa, buf);
 		}
 	}
@@ -8207,7 +8274,7 @@ static void vceLiveTick() {
 			char buf[260];
 			size_t len = 0;
 			for (size_t i = 0; i < arrsize(ring) && len + 12 < sizeof(buf); i++)
-				len += snprintf(buf + len, sizeof(buf) - len, " %x", ring[i]);
+				clampAppend(len, sizeof(buf), snprintf(buf + len, sizeof(buf) - len, " %x", ring[i]));
 			diskLogEvent("vce ring %s:%s", r ? "llq" : "1", buf);
 		}
 		// The first block's IB (IB_VM at dword 0, or 6 after our UPDATE_PTB/FLUSH_TLB/END) and fence: what the firmware
@@ -8239,7 +8306,7 @@ static void vceLiveTick() {
 				char buf[400];
 				size_t len = 0;
 				for (uint32_t i = part; i < dw && i < part + 32 && len + 12 < sizeof(buf); i++)
-					len += snprintf(buf + len, sizeof(buf) - len, " %x", ib[i]);
+					clampAppend(len, sizeof(buf), snprintf(buf + len, sizeof(buf) - len, " %x", ib[i]));
 				diskLogEvent("vce ib +%u:%s", part, buf);
 			}
 			// The feedback buffer: the IB's 0x05000005 packet (size, id, address hi, lo, ...).
@@ -8734,8 +8801,7 @@ static void smuReadClockTable() {
 		return;
 	smuClk.done = true;
 	uint64_t mc = smuLoad.mc + smuClkTableAt, phys = smuLoad.phys + smuClkTableAt;
-	smuClk.resp[0] = smuSendMessage(GetMaxSclkLevel, 0);
-	smuClk.maxLevel = gpuMmio[ARG];
+	smuClk.resp[0] = smuSendMessage(GetMaxSclkLevel, 0, &smuClk.maxLevel);
 	smuClk.resp[1] = smuSendMessage(SetClkTableAddrHi, static_cast<uint32_t>(mc >> 32));
 	smuClk.resp[2] = smuSendMessage(SetClkTableAddrLo, static_cast<uint32_t>(mc));
 	smuClk.resp[3] = smuSendMessage(ExecuteJob, smuClkTableJob);
@@ -8770,7 +8836,7 @@ static struct {
 
 static void smuEnableSclkDpm() {
 	using namespace Smu8;
-	if (smuDpm.done || !smuClk.done || checkKernelArgument("-crnosclkdpm"))
+	if (smuDpm.done || !smuClk.done || !gpuMmio || checkKernelArgument("-crnosclkdpm"))
 		return;
 	smuDpm.done = true;
 	uint32_t top = smuClk.maxLevel;
@@ -8794,8 +8860,7 @@ static void smuEnableSclkDpm() {
 	uint32_t hardMin = 2;
 	PE_parse_boot_argn("crsclkmin", &hardMin, sizeof(hardMin));
 	smuDpm.hardMin = hardMin = hardMin > top ? top : hardMin;
-	smuSendMessage(GetFeatureStatus, 0);
-	smuDpm.featuresBefore = gpuMmio[ARG];
+	smuSendMessage(GetFeatureStatus, 0, &smuDpm.featuresBefore);
 	gpuMmio[0x19A] = CgFreqTranVoting0;
 	gpuMmio[0x19B] = VotingRightsDefault;
 	smuDpm.resp[0] = smuSendMessage(EnableAllSmuFeatures, SclkDpmMask);
@@ -8808,8 +8873,7 @@ static void smuEnableSclkDpm() {
 	memcpy(&topFreq, smuClk.table + top * 12 + 8, 4);
 	smuDpm.resp[5] = smuSendMessage(SetMinDeepSleepSclk, 800);
 	smuDpm.resp[6] = smuSendMessage(SetWatermarkFrequency, topFreq);
-	smuDpm.resp[4] = smuSendMessage(GetFeatureStatus, 0);
-	smuDpm.featuresAfter = gpuMmio[ARG];
+	smuDpm.resp[4] = smuSendMessage(GetFeatureStatus, 0, &smuDpm.featuresAfter);
 	traceNote("sclkdpm=%x/%x ", smuDpm.resp[0], smuDpm.featuresAfter);
 	diskLogEvent("sclk dpm enabled: L%u-L%u, features %x -> %x, resp %x %x %x %x %x %x %x", smuDpm.hardMin,
 		smuDpm.softMax, smuDpm.featuresBefore, smuDpm.featuresAfter, smuDpm.resp[0], smuDpm.resp[1], smuDpm.resp[2],
@@ -10779,10 +10843,10 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 		// (DISPPLL_BG_CNTL.DISPPLL_BG_PDN = 1, the firmware's 0x80 read 0x81), and PLL0's reference select was reset. Linux
 		// DC's init_hw starts by running the VBIOS EnableDispPowerGating table on every pipe, with ATOM_INIT (7) and then
 		// ATOM_DISABLE (power gating off), which sets the display block up again. Do the same for both pipes first.
-		displaySetup(that, flag, "wake", callback->orgExecuteBiosCommandTable);
 		uint32_t restored = restoreAfterWake();
-		diskLogEvent("wake: %u registers restored before the first AUX transaction (VBIOS scratch and backlight from sleep%s)",
+		diskLogEvent("wake: %u registers restored before displaySetup (VBIOS scratch and backlight from sleep%s)",
 			restored, checkKernelArgument("-crwakeregrestore") ? ", boot-time display registers" : "");
+		displaySetup(that, flag, "wake", callback->orgExecuteBiosCommandTable);
 		// Wake #14 (log 1793329705): with 44 registers back (DC_GPIO_DEBUG included) AUX still timed out. Linux's legacy
 		// DCE 11 resume (dce_v11_0_resume -> amdgpu_atombios_encoder_init_dig) runs each DIG transmitter's
 		// ATOM_TRANSMITTER_ACTION_INIT (7) after power loss, which sets the PHY up again; Apple never does. Replay Apple's
@@ -12616,7 +12680,7 @@ static bool vceBridgeBlock(uint32_t *blk) {
 					char buf[400];
 					size_t pos = 0;
 					for (uint32_t i = 0; i < plen / 4 && i < 40 && pos + 12 < sizeof(buf); i++)
-						pos += snprintf(buf + pos, sizeof(buf) - pos, " %x", at(i));
+						clampAppend(pos, sizeof(buf), snprintf(buf + pos, sizeof(buf) - pos, " %x", at(i)));
 					diskLogEvent("vce bridge: encode packet (len %x) of IB %llx:%s", plen, ibVa, buf);
 				}
 				// Only these two: Mesa's encode packet gives the reference pictures as offsets in the context buffer
@@ -12660,7 +12724,7 @@ static bool vceBridgeBlock(uint32_t *blk) {
 					char buf[200];
 					size_t pos = 0;
 					for (uint32_t i = 0; i < plen / 4 && i < 16 && pos + 12 < sizeof(buf); i++)
-						pos += snprintf(buf + pos, sizeof(buf) - pos, " %x", at(i));
+						clampAppend(pos, sizeof(buf), snprintf(buf + pos, sizeof(buf) - pos, " %x", at(i)));
 					diskLogEvent("vce bridge: unknown packet %x (len %x) at dword %x of IB %llx:%s", cmd, plen, idx, ibVa,
 						buf);
 				}
@@ -13120,7 +13184,7 @@ static bool uvdBridgeIb(uint32_t vmid, uint64_t ibVa, uint32_t len, uint64_t &ib
 		size_t pos = 0;
 		for (uint32_t i = 0; i < 40 && pos + 12 < sizeof(buf); i++) {
 			auto *p = vceIbDword(vmid, msgVa + i * 4);
-			pos += snprintf(buf + pos, sizeof(buf) - pos, " %x", p ? *p : 0xDEADu);
+			clampAppend(pos, sizeof(buf), snprintf(buf + pos, sizeof(buf) - pos, " %x", p ? *p : 0xDEADu));
 		}
 		diskLogEvent("uvd bridge: message at va %llx:%s", msgVa, buf);
 	}
@@ -15151,7 +15215,7 @@ static void ctxDump() {
 			if (!(set[r / 32] & (1U << (r % 32))))
 				continue;
 			total++;
-			len += snprintf(line + len, sizeof(line) - len, " %x=%x", base + r * 4, val[r]);
+			clampAppend(len, sizeof(line), snprintf(line + len, sizeof(line) - len, " %x=%x", base + r * 4, val[r]));
 			if (len > 150) {
 				diskLogEvent("%s:%s", what, line);
 				len = 0;
@@ -15184,8 +15248,8 @@ static void censusLog() {
 		dump.logged = true;
 		static char hex[96 * 9 + 1];
 		size_t len = 0;
-		for (uint32_t w = 0; w < dump.count; w++)
-			len += static_cast<size_t>(snprintf(hex + len, sizeof(hex) - len, "%08x ", dump.words[w]));
+		for (uint32_t w = 0; w < dump.count && len + 1 < sizeof(hex); w++)
+			clampAppend(len, sizeof(hex), snprintf(hex + len, sizeof(hex) - len, "%08x ", dump.words[w]));
 		diskLogEvent("shader %llx code from dword %u (sample at %u): %s", dump.ps, dump.start, dump.mimgAt, hex);
 	}
 	uint32_t n = __atomic_load_n(&censusNum, __ATOMIC_ACQUIRE), batch = 0;
@@ -16936,12 +17000,13 @@ static void gcn2StageCrumb(const char *name, bool exit, uint32_t ret) {
 	if (!options && !(options = IORegistryEntry::fromPath("/options", gIODTPlane)))
 		return;
 	static char text[700];
-	size_t len = static_cast<size_t>(snprintf(text, sizeof(text), "%llu ms #%u ENTER %s | ih calls %u writes %u ring %s | before:",
+	size_t len = 0;
+	clampAppend(len, sizeof(text), snprintf(text, sizeof(text), "%llu ms #%u ENTER %s | ih calls %u writes %u ring %s | before:",
 		uptimeMs(), writes, name, __atomic_load_n(&ihHandlerCalls, __ATOMIC_RELAXED), ihTongaWrites,
 		ihMoveResult ? ihMoveResult : "-"));
-	for (uint32_t i = head > arrsize(recent) ? head - arrsize(recent) : 0; i + 1 < head && len < sizeof(text); i++) {
+	for (uint32_t i = head > arrsize(recent) ? head - arrsize(recent) : 0; i + 1 < head && len + 1 < sizeof(text); i++) {
 		auto &e = recent[i % arrsize(recent)];
-		len += static_cast<size_t>(snprintf(text + len, sizeof(text) - len, e.exit ? " %s=%x" : " >%s", e.name, e.ret));
+		clampAppend(len, sizeof(text), snprintf(text + len, sizeof(text) - len, e.exit ? " %s=%x" : " >%s", e.name, e.ret));
 	}
 	if (len >= sizeof(text))
 		len = sizeof(text) - 1;
