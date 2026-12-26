@@ -3713,25 +3713,33 @@ static void ddcPrepLine(uint32_t line, const char *caller) {
 		gpuMmio[speedReg] = newSpeed;
 	if (newSetup != setup)
 		gpuMmio[setupReg] = newSetup;
+	bool changed = (newMask != mask || newSpeed != speed || newSetup != setup);
+	uint32_t rdMask = changed ? gpuMmio[maskReg] : mask;
+	uint32_t rdSpeed = changed ? gpuMmio[speedReg] : speed;
+	uint32_t rdSetup = changed ? gpuMmio[setupReg] : setup;
 	__atomic_store_n(&ddcPrepBusy, 0U, __ATOMIC_RELEASE);
 	static uint32_t prepLogged;
-	if ((newMask != mask || newSpeed != speed || newSetup != setup) && prepLogged++ < 16)
+	if (changed && prepLogged++ < 16)
 		diskLogEvent("hdmi: DDC%u (%s, %u kHz): pad mask %x -> %x, speed %x -> %x, setup %x -> %x (time base %x)",
-			line + 1, caller, ddcKhz, mask, gpuMmio[maskReg], speed, gpuMmio[speedReg], setup, gpuMmio[setupReg], tb);
+			line + 1, caller, ddcKhz, mask, rdMask, speed, rdSpeed, setup, rdSetup, tb);
 }
 
 static bool edidBlockValid(const uint8_t *buf, uint32_t len, uint32_t offset) {
 	if (!buf || len < 128)
 		return false;
-	uint32_t sum = 0;
-	for (uint32_t i = 0; i < 128; i++)
-		sum += buf[i];
-	if ((sum & 0xFF) != 0)
-		return false;
-	if (offset == 0) {
-		static const uint8_t hdr[8] {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
-		if (memcmp(buf, hdr, 8) != 0)
+	uint32_t blocks = len / 128;
+	for (uint32_t b = 0; b < blocks; b++) {
+		const uint8_t *blk = buf + b * 128;
+		uint32_t sum = 0;
+		for (uint32_t i = 0; i < 128; i++)
+			sum += blk[i];
+		if ((sum & 0xFF) != 0)
 			return false;
+		if (offset == 0 && b == 0) {
+			static const uint8_t hdr[8] {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+			if (memcmp(blk, hdr, 8) != 0)
+				return false;
+		}
 	}
 	return true;
 }
@@ -3779,7 +3787,7 @@ static bool shortEdidReplyBad(const uint8_t *buf, uint32_t gotBytes, uint32_t wa
 }
 
 static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req, uint32_t origReplyBytes) {
-	uint32_t wantBytes = (req && req->replyBytes > 0) ? req->replyBytes : origReplyBytes;
+	uint32_t wantBytes = origReplyBytes > 0 ? origReplyBytes : (req ? req->replyBytes : 0);
 	if (!req || !req->replyBuffer || wantBytes == 0 || wantBytes > 256)
 		return false;
 	auto *prop = getOverrideEdid();
@@ -3861,7 +3869,7 @@ static IOReturn wrapGetEdidFromStream(void *that, void *param, size_t size) {
 				s->status = 1;
 				ret = kIOReturnNotFound;
 			}
-		} else if (ret == kIOReturnSuccess && st != 0) {
+		} else if (ret == kIOReturnSuccess && (st != 0 || !valid)) {
 			s->status = 1;
 			ret = kIOReturnNotFound;
 		}
@@ -5558,7 +5566,7 @@ namespace {
 			gcn2MmSlots(a, mmSaved, true);
 		if (i2cReq) {
 			auto *req = i2cReq;
-			uint32_t wantBytes = req->replyBytes > 0 ? req->replyBytes : origI2cReplyBytes;
+			uint32_t wantBytes = origI2cReplyBytes > 0 ? origI2cReplyBytes : req->replyBytes;
 			bool isEdid = req->replyBuffer && wantBytes >= 1 && wantBytes <= 256 && (req->replyAddress & 0xFE) == 0xA0;
 			uint32_t off = (req->sendBuffer && req->sendBytes >= 1) ? reinterpret_cast<const uint8_t *>(req->sendBuffer)[0] : 0;
 			static uint32_t i2cReqLogged;
@@ -5579,7 +5587,7 @@ namespace {
 			}
 			bool isIorErr = (static_cast<uint32_t>(ret) & 0xFFFF0000U) == 0xE0000000U;
 			bool badFullBlock = wantBytes >= 128 &&
-				!edidBlockValid(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, off);
+				(req->replyBytes < wantBytes || !edidBlockValid(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, off));
 			bool badShortBlock = wantBytes < 128 &&
 				shortEdidReplyBad(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, wantBytes, off);
 			if (isEdid && (isIorErr || req->result != 0 || badFullBlock || badShortBlock)) {
@@ -6994,8 +7002,25 @@ static uint64_t wrapStoneyFormatSmuDram(void *cail) {
 	return smuRegionStart + Smu8::RegionSize;
 }
 
+static uint32_t smuMailboxLock;
+static uint32_t smuMp0Lock;
+
 static uint32_t smuSendMessage(uint16_t msg, uint32_t arg) {
 	auto *mmio = gpuMmio;
+	if (!mmio)
+		return 0xA0000 | msg;
+	bool locked = false;
+	for (uint32_t t = 0; t < 150000; t++) {
+		if (!__atomic_exchange_n(&smuMailboxLock, 1U, __ATOMIC_ACQUIRE)) {
+			locked = true;
+			break;
+		}
+		IODelay(10);
+	}
+	if (!locked) {
+		diskLogEvent("smu msg %x arg %x -> LOCK_TIMEOUT", msg, arg);
+		return 0xB0000 | msg;
+	}
 	// SMU_MP1_SRBM2P_RESP_0 != 0: the previous message is done (Linux waits up to its usec_timeout; allow 1 s).
 	auto wait = [mmio]() {
 		uint32_t resp = 0;
@@ -7004,6 +7029,7 @@ static uint32_t smuSendMessage(uint16_t msg, uint32_t arg) {
 		return resp;
 	};
 	if (!wait()) {
+		__atomic_store_n(&smuMailboxLock, 0U, __ATOMIC_RELEASE);
 		diskLogEvent("smu msg %x arg %x -> BUSY (prev resp 0)", msg, arg);
 		return 0xB0000 | msg;  // still busy with the last message
 	}
@@ -7012,13 +7038,29 @@ static uint32_t smuSendMessage(uint16_t msg, uint32_t arg) {
 	mmio[Smu8::MSG] = msg;
 	smuLastMsg = msg;
 	uint32_t resp = wait();
-	diskLogEvent("smu msg %x arg %x -> resp %x, out arg %x", msg, arg, resp, mmio[Smu8::ARG]);
+	uint32_t outArg = mmio[Smu8::ARG];
+	__atomic_store_n(&smuMailboxLock, 0U, __ATOMIC_RELEASE);
+	diskLogEvent("smu msg %x arg %x -> resp %x, out arg %x", msg, arg, resp, outArg);
 	return resp ? resp : 0xC0000 | msg;  // never answered
 }
 
 static uint32_t smuReadSram(uint32_t address) {
-	gpuMmio[Smu8::MP0PUB_IND_INDEX] = Smu8::SramBase + address;
-	return gpuMmio[Smu8::MP0PUB_IND_DATA];
+	auto *mmio = gpuMmio;
+	if (!mmio)
+		return 0;
+	bool locked = false;
+	for (uint32_t t = 0; t < 10000; t++) {
+		if (!__atomic_exchange_n(&smuMp0Lock, 1U, __ATOMIC_ACQUIRE)) {
+			locked = true;
+			break;
+		}
+		IODelay(1);
+	}
+	mmio[Smu8::MP0PUB_IND_INDEX] = Smu8::SramBase + address;
+	uint32_t val = mmio[Smu8::MP0PUB_IND_DATA];
+	if (locked)
+		__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
+	return val;
 }
 
 // Steps: 1 region written, 2 DriverDramAddrHi/Lo + InitJobs, 3 ARAM save job, 4 power-profiling job, 5 boot-up job
@@ -7354,7 +7396,7 @@ static void smuLoadFirmware(void *cail) {
 static void smuReloadCp() {
 	using namespace Smu8;
 	auto *mmio = gpuMmio;
-	if (!mmio || !smuLoad.result || strcmp(smuLoad.result, "loaded") || smuCpReloadTask == 0xFFFF ||
+	if (!mmio || !smuLoad.result || strcmp(smuLoad.result, "loaded") || smuCpReloadTask == 0xFFFF || smuUsedBiosFb ||
 		checkKernelArgument("-crnosmureload"))
 		return;
 	constexpr uint32_t CP_ME_CNTL = 0x21B6;
@@ -8779,6 +8821,7 @@ static void smuEnableSclkDpm() {
 // their usual triggers).
 static void smuResetAfterPowerLoss() {
 	smuLoad = {};
+	smuClk.done = false;
 	smuDpm.done = false;
 	smuVideo.done = false;
 }
@@ -9426,7 +9469,13 @@ void CRDriver::setGpuModel() {
 		auto *given = OSDynamicCast(OSData, iGPU->getProperty("model"));
 		if (given && given->getLength() > 1 && given->getLength() < sizeof(model) &&
 			!strnstr(static_cast<char *>(const_cast<void *>(given->getBytesNoCopy())), "Polaris", given->getLength())) {
-			lilu_os_strlcpy(model, static_cast<const char *>(given->getBytesNoCopy()), given->getLength());
+			const auto *raw = static_cast<const char *>(given->getBytesNoCopy());
+			size_t n = given->getLength();
+			size_t copyLen = 0;
+			while (copyLen < n && copyLen + 1 < sizeof(model) && raw[copyLen] != '\0')
+				copyLen++;
+			memcpy(model, raw, copyLen);
+			model[copyLen] = '\0';
 		} else {
 			uint32_t brand[13] {};
 			for (uint32_t i = 0; i < 3; i++) {
@@ -10438,6 +10487,7 @@ IOReturn CRDriver::wrapInstallInterrupts(void *that) {
 // DIG1 in HDMI mode, until a wake ran this (log 1746955837: DENTIST_DISPCLK_CNTL 0x64190064, DID 0x64 = 100 MHz from
 // the 3.6 GHz VCO, before; 847 MHz after, and the picture came up).
 static uint32_t dispclkSet;  // DENTIST_DISPCLK_CNTL after our display engine clock set, 0 if not set
+static uint32_t crtcReclockFails;
 static void displaySetup(void *that, uint32_t flag, const char *when, mach_vm_address_t orgTable, int8_t singlePipe = -1) {
 	auto org = reinterpret_cast<uint8_t (*)(void *, uint32_t, void *, uint32_t)>(orgTable);
 	if (!checkKernelArgument("-crnowakerestore")) {
@@ -10724,6 +10774,7 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 			edpSeen = true;
 	}
 	if (aux && __atomic_exchange_n(&wakeRestorePending, false, __ATOMIC_RELAXED)) {
+		__atomic_store_n(&crtcReclockFails, 0U, __ATOMIC_RELAXED);
 		// Wake #23 (log 1793351154, the wider diff): the display PLL bandgap is powered down after S3
 		// (DISPPLL_BG_CNTL.DISPPLL_BG_PDN = 1, the firmware's 0x80 read 0x81), and PLL0's reference select was reset. Linux
 		// DC's init_hw starts by running the VBIOS EnableDispPowerGating table on every pipe, with ATOM_INIT (7) and then
@@ -10876,9 +10927,8 @@ uint8_t CRDriver::wrapExecuteBiosCommandTable(void *that, uint32_t table, void *
 					AtomDispPowerGatingTable, pg, flag);
 			uint32_t dentist = gpuMmio[0x124];
 			uint32_t did = dentist & 0x7F;
-			static uint32_t crtcReclockFails;
 			bool needReclock = !dispclkSet || did >= 0x40 || did != (dispclkSet & 0x7F);
-			bool reclock = needReclock && crtcReclockFails < 3;
+			bool reclock = needReclock && __atomic_load_n(&crtcReclockFails, __ATOMIC_RELAXED) < 3;
 			if (reclock) {
 				displaySetup(that, flag, "crtc enable", callback->orgExecuteBiosCommandTable,
 					pipe < 2 ? static_cast<int8_t>(pipe) : static_cast<int8_t>(-1));
@@ -16178,8 +16228,12 @@ const char *CRDriver::composeReport(uint32_t t, const char *tree) {
 			};
 			uint64_t carveout = static_cast<uint64_t>(m[Reg::MC_VM_FB_OFFSET] & 0x3FFFF) << 22;
 			uint64_t fbBase = static_cast<uint64_t>(m[Reg::MC_VM_FB_LOCATION] & 0xFFFF) << 24;
+			uint64_t fbTop = (static_cast<uint64_t>(m[Reg::MC_VM_FB_LOCATION] >> 16) + 1) << 24;
+			uint64_t fbSize = fbTop > fbBase ? (fbTop - fbBase) : 0;
 			uint64_t wbMc = static_cast<uint64_t>(snap.wptrAddrHi & 0xFF) << 32 | (snap.wptrAddrLo & ~3U);
-			uint64_t ringFb = snap.ringGpu - fbBase, wbFb = wbMc - fbBase;
+			bool ringInFb = snap.ringGpu >= fbBase, wbInFb = wbMc >= fbBase;
+			uint64_t ringFb = ringInFb ? (snap.ringGpu - fbBase) : ~0ULL;
+			uint64_t wbFb = wbInFb ? (wbMc - fbBase) : ~0ULL;
 			uint64_t bar0 = 0, bar0Size = 0;
 			if (auto *gpu = iGPU)
 				if (auto *range = gpu->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
@@ -16193,7 +16247,8 @@ const char *CRDriver::composeReport(uint32_t t, const char *tree) {
 			} views[] {{"carve-out", false}, {"bar0", true}};
 			for (auto &view : views) {
 				uint64_t base = view.viaBar ? bar0 : carveout;
-				if (!base || (view.viaBar && (ringFb + 64 > bar0Size || wbFb + 4 > bar0Size))) {
+				uint64_t limit = view.viaBar ? bar0Size : fbSize;
+				if (!base || !ringInFb || !wbInFb || ringFb > limit || limit - ringFb < 64 || wbFb > limit || limit - wbFb < 4) {
 					add(" %s n/a;", view.name);
 					continue;
 				}

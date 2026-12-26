@@ -101,14 +101,15 @@ bool VBIOS::inject(IOPCIDevice *pci, uint16_t vendorId, uint16_t deviceId) {
 	uint32_t tableSize = table->getLength();
 	bool injected = false;
 
-	if (tableSize < sizeof(Vfct) || reinterpret_cast<const AcpiHeader *>(base)->length > tableSize) {
+	uint32_t acpiLen = tableSize >= sizeof(AcpiHeader) ? reinterpret_cast<const AcpiHeader *>(base)->length : 0;
+	if (tableSize < sizeof(Vfct) || acpiLen < sizeof(Vfct) || acpiLen > tableSize) {
 		setStatus(pci, "VFCT table too short");
 	} else {
-		tableSize = reinterpret_cast<const AcpiHeader *>(base)->length;
+		tableSize = acpiLen;
 		uint32_t offset = reinterpret_cast<const Vfct *>(base)->vbiosImageOffset;
 		uint8_t bus = pci->getBusNumber(), dev = pci->getDeviceNumber(), func = pci->getFunctionNumber();
 
-		while (offset + sizeof(VfctImageHeader) <= tableSize) {
+		while (offset <= tableSize && tableSize - offset >= sizeof(VfctImageHeader)) {
 			auto *image = reinterpret_cast<const VfctImageHeader *>(base + offset);
 			uint32_t dataOffset = offset + sizeof(VfctImageHeader);
 			if (image->imageLength == 0 || image->imageLength > tableSize - dataOffset) {
@@ -149,6 +150,8 @@ bool VBIOS::inject(IOPCIDevice *pci, uint16_t vendorId, uint16_t deviceId) {
 	}
 
 	table->release();
+	if (!injected)
+		return injectFromShadow(pci, vendorId, deviceId);
 	return injected;
 }
 
