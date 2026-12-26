@@ -3712,12 +3712,40 @@ static void logEdidBlock(const char *tag, uint32_t id, const uint8_t *buf, uint3
 		buf[126], buf[127], sum & 0xFF, (sum & 0xFF) == 0 ? "ok" : "BAD");
 }
 
+static OSData *getOverrideEdid() {
+	if (!vbiosOwner)
+		return nullptr;
+	if (auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL01,override-no-edid")))
+		if (prop->getLength() >= 128)
+			return prop;
+	if (auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL00,override-no-edid")))
+		if (prop->getLength() >= 128)
+			return prop;
+	return nullptr;
+}
+
+static bool shortEdidReplyBad(const uint8_t *buf, uint32_t gotBytes, uint32_t wantBytes, uint32_t off) {
+	if (!buf || gotBytes < wantBytes || gotBytes == 0)
+		return true;
+	if (off == 0 && wantBytes >= 8) {
+		static const uint8_t hdr[8] {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+		if (memcmp(buf, hdr, 8) != 0)
+			return true;
+	}
+	bool allZero = true, allFF = true;
+	for (uint32_t i = 0; i < gotBytes; i++) {
+		if (buf[i] != 0x00) allZero = false;
+		if (buf[i] != 0xFF) allFF = false;
+	}
+	return allZero || allFF;
+}
+
 static bool tryFallbackEdid(const char *tag, uint32_t bus, IOI2CRequest *req, uint32_t origReplyBytes) {
 	uint32_t wantBytes = (req && req->replyBytes > 0) ? req->replyBytes : origReplyBytes;
-	if (!vbiosOwner || !req || !req->replyBuffer || wantBytes == 0 || wantBytes > 256)
+	if (!req || !req->replyBuffer || wantBytes == 0 || wantBytes > 256)
 		return false;
-	auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL01,override-no-edid"));
-	if (!prop || prop->getLength() < 128)
+	auto *prop = getOverrideEdid();
+	if (!prop)
 		return false;
 	const auto *src = static_cast<const uint8_t *>(prop->getBytesNoCopy());
 	uint32_t srcLen = prop->getLength();
@@ -3780,17 +3808,20 @@ static IOReturn wrapGetEdidFromStream(void *that, void *param, size_t size) {
 			s->data[0], s->data[1], s->data[2], s->data[3], s->data[4], s->data[5], s->data[6], s->data[7],
 			s->data[127]);
 	}
-	bool isHdmiPort = (hdmiConnectorIdx >= 0) && (port == static_cast<uint32_t>(hdmiConnectorIdx + 1));
+	uint32_t hdmiPort = (hdmiConnectorIdx >= 0) ? static_cast<uint32_t>(hdmiConnectorIdx + 1) : 2U;
+	bool isHdmiPort = (port == hdmiPort);
 	if (isHdmiPort && (ret != kIOReturnSuccess || !valid)) {
-		if (vbiosOwner) {
-			auto *prop = OSDynamicCast(OSData, vbiosOwner->getProperty("AAPL01,override-no-edid"));
-			if (prop && prop->getLength() >= (block + 1) * 128) {
+		if (auto *prop = getOverrideEdid()) {
+			if (prop->getLength() >= (block + 1) * 128) {
 				const auto *src = static_cast<const uint8_t *>(prop->getBytesNoCopy());
 				memcpy(s->data, src + block * 128, 128);
 				s->status = 0;
 				ret = kIOReturnSuccess;
-				diskLogEvent("hdmi: agdc.getEdid(port %u.%u blk=%u) substituted AAPL01,override-no-edid (csum=%02x)",
+				diskLogEvent("hdmi: agdc.getEdid(port %u.%u blk=%u) substituted override-no-edid (csum=%02x)",
 					port, stream, block, s->data[127]);
+			} else {
+				s->status = 1;
+				ret = kIOReturnNotFound;
 			}
 		}
 	} else if (!isHdmiPort && ret == kIOReturnSuccess && st != 0) {
@@ -5506,7 +5537,9 @@ namespace {
 			bool isIorErr = (static_cast<uint32_t>(ret) & 0xFFFF0000U) == 0xE0000000U;
 			bool badFullBlock = wantBytes >= 128 &&
 				!edidBlockValid(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, off);
-			if (isEdid && (isIorErr || req->result != 0 || badFullBlock)) {
+			bool badShortBlock = wantBytes < 128 &&
+				shortEdidReplyBad(reinterpret_cast<const uint8_t *>(req->replyBuffer), req->replyBytes, wantBytes, off);
+			if (isEdid && (isIorErr || req->result != 0 || badFullBlock || badShortBlock)) {
 				if (tryFallbackEdid(stages[N].name, arg, req, origI2cReplyBytes) && isIorErr)
 					ret = kIOReturnSuccess;
 			}
