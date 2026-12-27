@@ -69,6 +69,13 @@ namespace {
 		return map;
 	}
 
+	void clampAppend(size_t &pos, size_t cap, int n) {
+		if (n <= 0 || cap == 0)
+			return;
+		size_t add = static_cast<size_t>(n);
+		pos = (add >= cap - pos) ? (cap - 1) : (pos + add);
+	}
+
 	// The set bits of a 256-bit local APIC vector register (8 dwords, 0x10 apart), as "v,v,v" (at most 6 shown).
 	void vectors(volatile uint32_t *lapic, uint32_t offset, char *out, size_t size) {
 		size_t len = 0;
@@ -82,7 +89,7 @@ namespace {
 					continue;
 				total++;
 				if (shown++ < 6 && len + 6 < size)
-					len += static_cast<size_t>(snprintf(out + len, size - len, "%s%x", len ? "," : "", i * 32 + b));
+					clampAppend(len, size, snprintf(out + len, size - len, "%s%x", len ? "," : "", i * 32 + b));
 			}
 		}
 		if (total > 6 && len + 8 < size)
@@ -157,11 +164,12 @@ namespace {
 
 			char hp[96] = "?";
 			if (hpet) {
-				size_t len = static_cast<size_t>(snprintf(hp, sizeof(hp), "%llx/%llx", hpet[0x10 / 8], hpet[0x20 / 8]));
+				size_t len = 0;
+				clampAppend(len, sizeof(hp), snprintf(hp, sizeof(hp), "%llx/%llx", hpet[0x10 / 8], hpet[0x20 / 8]));
 				for (uint32_t t = 0; t < 3 && len + 16 < sizeof(hp); t++) {
 					uint64_t conf = hpet[(0x100 + 0x20 * t) / 8];
 					if (conf & (1 << 2))  // Tn_INT_ENB_CNF
-						len += static_cast<size_t>(snprintf(hp + len, sizeof(hp) - len, " t%u=%llx", t, conf & 0xFFFF));
+						clampAppend(len, sizeof(hp), snprintf(hp + len, sizeof(hp) - len, " t%u=%llx", t, conf & 0xFFFF));
 				}
 			}
 
@@ -175,7 +183,7 @@ namespace {
 					uint32_t low = ioapic[0x10 / 4];
 					if (low & (1 << 16))  // masked
 						continue;
-					len += static_cast<size_t>(snprintf(io + len, sizeof(io) - len, "%s%u:%x%s%s", len ? "," : "", pin,
+					clampAppend(len, sizeof(io), snprintf(io + len, sizeof(io) - len, "%s%u:%x%s%s", len ? "," : "", pin,
 						low & 0xFF, (low & (1 << 15)) ? "L" : "", (low & (1 << 14)) ? "R" : ""));
 				}
 				ml_set_interrupts_enabled(enabled);

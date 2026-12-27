@@ -3205,8 +3205,8 @@ static void wakeFilterPrepare() {
 			if ((pmc & kPCIPMCD2Support) && (pmc & kPCIPMCPMESupportFromD2) && pci->hasPCIPowerManagement(kPCIPMCPMESupportFromD2))
 				r = pci->enablePCIPowerManagement(kPCIPMCSPowerStateD2);
 			if (d2Len >= 0 && static_cast<size_t>(d2Len) < sizeof(wakeD2List))
-				d2Len += snprintf(wakeD2List + d2Len, sizeof(wakeD2List) - static_cast<size_t>(d2Len), "%s%s PMC %04x %x",
-					d2Len ? ", " : "", tag, pmc, r);
+				clampAppend(d2Len, sizeof(wakeD2List), snprintf(wakeD2List + d2Len, sizeof(wakeD2List) - static_cast<size_t>(d2Len), "%s%s PMC %04x %x",
+					d2Len ? ", " : "", tag, pmc, r));
 		}
 	}
 	if (iter)
@@ -3242,8 +3242,8 @@ static void wakeFilterPrepare() {
 				rl = 0;
 			wakeRemapSrc[wakeRemapCount++] = WakeUsbSources[i];
 			if (rl >= 0 && static_cast<size_t>(rl) < sizeof(line))
-				rl += snprintf(line + rl, sizeof(line) - static_cast<size_t>(rl), "%ssource %u (GPE %x, no device 0x%x)",
-					wakeRemapCount > 1 ? ", " : "", WakeUsbSources[i], gpe, WakeUsbDevices[i]);
+				clampAppend(rl, sizeof(line), snprintf(line + rl, sizeof(line) - static_cast<size_t>(rl), "%ssource %u (GPE %x, no device 0x%x)",
+					wakeRemapCount > 1 ? ", " : "", WakeUsbSources[i], gpe, WakeUsbDevices[i]));
 		}
 		diskLogEvent("wake filter: USB wake lines of absent controllers re-routed at S3 entry: %s", line);
 	}
@@ -3309,9 +3309,9 @@ static void wakeFilterReport() {
 		return;
 	char before[80] {}, after[80] {};
 	int lb = 0, la = 0;
-	for (uint16_t i = acpiGpe0Half; i-- > 0 && lb >= 0 && la >= 0;) {
-		lb += snprintf(before + lb, sizeof(before) - static_cast<size_t>(lb), "%02x", wakeEnBefore[i]);
-		la += snprintf(after + la, sizeof(after) - static_cast<size_t>(la), "%02x", wakeEnAfter[i]);
+	for (uint16_t i = acpiGpe0Half; i-- > 0 && lb >= 0 && static_cast<size_t>(lb) < sizeof(before) && la >= 0 && static_cast<size_t>(la) < sizeof(after);) {
+		clampAppend(lb, sizeof(before), snprintf(before + lb, sizeof(before) - static_cast<size_t>(lb), "%02x", wakeEnBefore[i]));
+		clampAppend(la, sizeof(after), snprintf(after + la, sizeof(after) - static_cast<size_t>(la), "%02x", wakeEnAfter[i]));
 	}
 	diskLogEvent("wake filter: last sleep GPE0 enable %s -> %s (allowed: %s), PM1 enable %04x +PCIEXP_WAKE_DIS; %u sleeps "
 		"filtered", before, after, wakeAllowList, wakePm1Before, wakeFiltered);
@@ -7080,10 +7080,11 @@ static uint32_t smuReadSram(uint32_t address) {
 		}
 		IODelay(1);
 	}
+	if (!locked)
+		return 0;
 	mmio[Smu8::MP0PUB_IND_INDEX] = Smu8::SramBase + address;
 	uint32_t val = mmio[Smu8::MP0PUB_IND_DATA];
-	if (locked)
-		__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
 	return val;
 }
 
@@ -7099,10 +7100,11 @@ static void smuWriteSram(uint32_t address, uint32_t value) {
 		}
 		IODelay(1);
 	}
+	if (!locked)
+		return;
 	mmio[Smu8::MP0PUB_IND_INDEX] = Smu8::SramBase + address;
 	mmio[Smu8::MP0PUB_IND_DATA] = value;
-	if (locked)
-		__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
 }
 
 // Steps: 1 region written, 2 DriverDramAddrHi/Lo + InitJobs, 3 ARAM save job, 4 power-profiling job, 5 boot-up job
@@ -7608,10 +7610,11 @@ static uint32_t smcRead(uint32_t reg) {
 		}
 		IODelay(1);
 	}
+	if (!locked)
+		return 0;
 	mmio[Smu8::MP0PUB_IND_INDEX] = reg;
 	uint32_t val = mmio[Smu8::MP0PUB_IND_DATA];
-	if (locked)
-		__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
 	return val;
 }
 
@@ -7627,10 +7630,11 @@ static void smcWrite(uint32_t reg, uint32_t value) {
 		}
 		IODelay(1);
 	}
+	if (!locked)
+		return;
 	mmio[Smu8::MP0PUB_IND_INDEX] = reg;
 	mmio[Smu8::MP0PUB_IND_DATA] = value;
-	if (locked)
-		__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&smuMp0Lock, 0U, __ATOMIC_RELEASE);
 }
 
 static bool videoClocksSet(const char *when) {
@@ -7925,15 +7929,15 @@ static bool wrapUvdStart(void *that) {
 		uint32_t fwSize = *reinterpret_cast<uint32_t *>(e + 0x128);
 		auto *m = gpuMmio;
 		uint64_t bar = static_cast<uint64_t>(m[0x3C5E]) << 32 | m[0x3C5F];
-		char head[200];
+		char head[200] {};
 		size_t p = 0;
 		for (uint32_t i = 0; fwCpu && i < 8 && p + 12 < sizeof(head); i++)
-			p += snprintf(head + p, sizeof(head) - p, " %x", fwCpu[i]);
-		char at[200];
+			clampAppend(p, sizeof(head), snprintf(head + p, sizeof(head) - p, " %x", fwCpu[i]));
+		char at[200] {};
 		p = 0;
 		uint32_t off0 = m[0x3D82] << 3;
 		for (uint32_t i = 0; fwCpu && off0 + 32 <= fwSize && i < 8 && p + 12 < sizeof(at); i++)
-			p += snprintf(at + p, sizeof(at) - p, " %x", fwCpu[off0 / 4 + i]);
+			clampAppend(p, sizeof(at), snprintf(at + p, sizeof(at) - p, " %x", fwCpu[off0 / 4 + i]));
 		diskLogEvent("uvd fw: memory cpu %p size %x (+0x138 %llx +0x168 %llx); cache bar %llx, windows %x/%x %x/%x %x/%x "
 			"(byte offset/size); image at 0:%s; at window 0:%s", fwCpu, fwSize, *reinterpret_cast<uint64_t *>(e + 0x138),
 			*reinterpret_cast<uint64_t *>(e + 0x168), bar, off0, m[0x3D83], m[0x3D84] << 3, m[0x3D85], m[0x3D86] << 3,
@@ -8083,6 +8087,8 @@ static uint32_t vceVariantsSent;  // the bridge's create IB variants on ring 1 (
 
 static bool gartRead(uint64_t addr, uint32_t *out, uint32_t bytes) {
 	auto *m = gpuMmio;
+	if (!m)
+		return false;
 	uint64_t table = static_cast<uint64_t>(m[0x54F]) << 12, start = static_cast<uint64_t>(m[0x557]) << 12;
 	uint64_t carveout = static_cast<uint64_t>(m[Reg::MC_VM_FB_OFFSET] & 0x3FFFF) << 22;
 	if (!table || !start || addr < start || (addr & 0xFFF) + bytes > 0x1000)
@@ -8108,6 +8114,8 @@ static bool gartRead(uint64_t addr, uint32_t *out, uint32_t bytes) {
 // The GART (VM context 0) page table entry for a GART address, as the hardware reads it (table in the carve-out).
 static uint64_t gartPte(uint64_t addr) {
 	auto *m = gpuMmio;
+	if (!m)
+		return 0;
 	uint64_t table = static_cast<uint64_t>(m[0x54F]) << 12, start = static_cast<uint64_t>(m[0x557]) << 12;
 	uint64_t carveout = static_cast<uint64_t>(m[Reg::MC_VM_FB_OFFSET] & 0x3FFFF) << 22;
 	uint64_t phys = carveout + table + ((addr - start) >> 12) * 8, pte = 0;
@@ -10191,10 +10199,10 @@ void CRDriver::wrapIhSetHardwareEnabled(void *that, bool enable) {
 	}
 	// A new enable starts from a freshly programmed ring: give the storm breaker a clean slate (it tripped on the stale
 	// interrupts right after a wake, before the GPU was re-initialised, and then ignored every interrupt for good).
-	if (enable && !off && __atomic_load_n(&ihStormBroken, __ATOMIC_RELAXED)) {
+	if (enable && !off && __atomic_load_n(&ihStormBroken, __ATOMIC_ACQUIRE)) {
 		ihWindowStart = 0;
 		ihWindowCalls = 0;
-		__atomic_store_n(&ihStormBroken, false, __ATOMIC_RELAXED);
+		__atomic_store_n(&ihStormBroken, false, __ATOMIC_RELEASE);
 		diskLogEvent("ih storm breaker re-armed on IH enable");
 	}
 	if (gpuMmio && !gcn2 && !checkKernelArgument("-crnoihfix")) {
@@ -10217,7 +10225,7 @@ void CRDriver::wrapIhSetHardwareEnabled(void *that, bool enable) {
 // screen froze with the kernel running, which is what every "freeze" with SCLK DPM since nvram183 was.
 void CRDriver::wrapIhHandler(void *that, void *owner, void *arg, void *nub, int source) {
 	uint32_t calls = __atomic_add_fetch(&ihHandlerCalls, 1, __ATOMIC_RELAXED);
-	if (ihStormBroken)
+	if (__atomic_load_n(&ihStormBroken, __ATOMIC_ACQUIRE))
 		return;
 	// GCN 2: the storm breaker reads and writes VI IH offsets directly.
 	if (isGcn2(callback->family)) {
@@ -10267,7 +10275,7 @@ void CRDriver::wrapIhHandler(void *that, void *owner, void *arg, void *nub, int 
 		}
 		mmio[IhReg::CNTL] = ihSnapshot.cntl & ~1u;      // ENABLE_INTR off
 		mmio[IhReg::RB_CNTL] = ihSnapshot.rbCntl & ~1u; // RB_ENABLE off
-		ihStormBroken = true;
+		__atomic_store_n(&ihStormBroken, true, __ATOMIC_RELEASE);
 		return;
 	}
 	int32_t before = preemptionLevelOff >= 0 ? preemptionLevel() : 0;
@@ -12134,7 +12142,7 @@ static void vmCacheBegin() {
 
 static uint64_t ibVaToPhysWalk(uint32_t vmid, uint64_t va, VmCacheEntry *slot, uint32_t *flags = nullptr) {
 	auto *mmio = gpuMmio;
-	if (!vmid || vmid > 15)
+	if (!mmio || !vmid || vmid > 15)
 		return 0;
 	uint64_t page = va >> 12;
 	vmWalks++;
@@ -12151,6 +12159,8 @@ static uint64_t ibVaToPhysWalk(uint32_t vmid, uint64_t va, VmCacheEntry *slot, u
 			__atomic_store_n(&vmKnown, true, __ATOMIC_RELEASE);
 		}
 	}
+	if (page < start)
+		return 0;
 	uint32_t depth = (cntl >> 1) & 3, block = (cntl >> 24) & 0xF;
 	uint64_t pdb = static_cast<uint64_t>(vmid < 8 ? mmio[0x550 + vmid - 1] : mmio[0x50E + vmid - 8]) << 12;
 	uint64_t pfn = page - start;
@@ -12337,6 +12347,8 @@ static bool vceBridgeInit() {
 		return b.ok;
 	b.tried = true;
 	auto *m = gpuMmio;
+	if (!m)
+		return false;
 	uint64_t table = static_cast<uint64_t>(m[0x54F]) << 12, start = static_cast<uint64_t>(m[0x557]),
 			 end = static_cast<uint64_t>(m[0x55F]);
 	if (!table || !start || end <= start || end - start > 0x100000) {
@@ -13376,11 +13388,11 @@ static void uvdBridgeRing(void *that) {
 				ring[loAt] = static_cast<uint32_t>(ibGart);
 				// One frame as sent (pairs from the IB's VMID write, through the fence).
 				if (!u.ibs) {
-					char buf[480];
+					char buf[480] {};
 					size_t p = 0;
 					uint32_t start = vmidAt >= 9 ? vmidAt - 9 : 0;
 					for (uint32_t i = 0; i < 0x40 && p + 12 < sizeof(buf); i++)
-						p += snprintf(buf + p, sizeof(buf) - p, " %x", ring[(start + i) % size]);
+						clampAppend(p, sizeof(buf), snprintf(buf + p, sizeof(buf) - p, " %x", ring[(start + i) % size]));
 					diskLogEvent("uvd bridge: ring frame from %x:%s", start, buf);
 				}
 				if (u.ibs++ < 12)
@@ -13410,13 +13422,15 @@ static void uvdBridgeTick() {
 	samples++;
 	auto *m = gpuMmio;
 	auto bytes = [&](uint64_t va, char *out, size_t room) {
+		if (room)
+			out[0] = '\0';
 		size_t p = 0;
 		for (uint32_t i = 0; i < 4 && p + 12 < room; i++) {
 			uint64_t phys = u.vmid ? ibVaToPhys(u.vmid, va + i * 4) : 0;
 			uint32_t v = 0xDEADDEAD;
 			if (phys)
 				ibReadPhys(phys, 4, &v, false);
-			p += snprintf(out + p, room - p, " %08x", v);
+			clampAppend(p, room, snprintf(out + p, room - p, " %08x", v));
 		}
 	};
 	char y0[64], y1[64], y2[64], c0[64], fb[64];
@@ -13456,14 +13470,14 @@ static void uvdBridgeTick() {
 				chromaRows++;
 				chromaLast = r;
 			}
-		char fbs[200];
+		char fbs[200] {};
 		size_t p = 0;
 		for (uint32_t i = 0; i < 16 && p + 12 < sizeof(fbs); i++) {
 			uint32_t v = 0;
 			uint64_t phys = ibVaToPhys(u.vmid, u.fbVa + i * 4);
 			if (phys)
 				ibReadPhys(phys, 4, &v, false);
-			p += snprintf(fbs + p, sizeof(fbs) - p, " %x", v);
+			clampAppend(p, sizeof(fbs), snprintf(fbs + p, sizeof(fbs) - p, " %x", v));
 		}
 		diskLogEvent("uvd sample %u: dt %llx luma rows with data %u (last %u), chroma %u (last %u); feedback:%s", samples,
 			u.dtVa, lumaRows, lumaLast, chromaRows, chromaLast, fbs);
